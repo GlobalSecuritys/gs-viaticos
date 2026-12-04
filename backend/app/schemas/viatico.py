@@ -11,6 +11,7 @@ TipoGasto = Literal[
     "parqueadero",
     "materiales",
     "alquiler_escalera",
+    "colaborador",
     "otros",
     "plan_datos_moviles",
 ]

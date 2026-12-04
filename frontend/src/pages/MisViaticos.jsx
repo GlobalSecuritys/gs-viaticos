@@ -25,6 +25,7 @@ const ICONO_GASTO = {
   parqueadero: '🅿',
   materiales: '📦',
   alquiler_escalera: '🪜',
+  colaborador: '🧑‍🔧',
   plan_datos_moviles: '📶',
   otros: '📎',
 };
@@ -37,6 +38,7 @@ const CONCEPTOS_BASE = [
   { id: 'parqueadero', label: 'Parqueadero' },
   { id: 'materiales', label: 'Materiales' },
   { id: 'alquiler_escalera', label: 'Alquiler de escalera' },
+  { id: 'colaborador', label: 'Colaborador' },
 ];
 
 const TIPOS_PERMITIDOS = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'application/pdf'];

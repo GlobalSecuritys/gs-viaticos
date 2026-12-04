@@ -8,6 +8,7 @@ export const LABEL_CONCEPTO = {
     alimentacion: 'Alimentación',
     materiales: 'Materiales',
     alquiler_escalera: 'Alquiler de escalera',
+    colaborador: 'Colaborador',
     otros: 'Otros',
 };
 

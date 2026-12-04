@@ -18,6 +18,7 @@ const CONCEPTOS_BASE = [
     { value: 'parqueadero', label: 'Parqueadero' },
     { value: 'materiales', label: 'Materiales' },
     { value: 'alquiler_escalera', label: 'Alquiler de escalera' },
+    { value: 'colaborador', label: 'Colaborador' },
 ];
 
 function hoyISO() {
