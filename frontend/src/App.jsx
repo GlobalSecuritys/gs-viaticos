@@ -27,10 +27,12 @@ import CalidadDetalleProceso from './pages/CalidadDetalleProceso';
 import SeccionEnConstruccion from './pages/SeccionEnConstruccion';
 import EscuelaGSB from './pages/EscuelaGSB';
 import Inventario from './pages/Inventario';
+import NevadaNavidad from './components/NevadaNavidad';
 
 export default function App() {
   return (
     <BrowserRouter>
+      <NevadaNavidad />
       <AuthProvider>
         <Routes>
           <Route path="/login" element={<Login />} />

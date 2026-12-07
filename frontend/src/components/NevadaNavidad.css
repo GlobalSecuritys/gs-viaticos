@@ -1,0 +1,40 @@
+.nevada-navidad {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none; /* nunca bloquea clics */
+  z-index: 9999;
+}
+
+.nevada-copo {
+  position: absolute;
+  top: -24px;
+  color: #93c5fd; /* azul hielo: visible sobre fondos claros y oscuros */
+  text-shadow: 0 0 4px rgba(255, 255, 255, 0.9);
+  user-select: none;
+  animation-name: nevada-caer;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+  will-change: transform;
+}
+
+@keyframes nevada-caer {
+  0% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(var(--deriva), 52vh, 0) rotate(180deg);
+  }
+  100% {
+    transform: translate3d(0, 106vh, 0) rotate(360deg);
+  }
+}
+
+/* Con "reducir movimiento" (o animaciones de Windows apagadas):
+   copos quietos repartidos por la pantalla, sin animación. */
+@media (prefers-reduced-motion: reduce) {
+  .nevada-copo {
+    animation: none;
+    top: var(--top-quieto);
+  }
+}
