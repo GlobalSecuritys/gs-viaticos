@@ -9,32 +9,51 @@
 .nevada-copo {
   position: absolute;
   top: -24px;
+  opacity: 0;
   color: #93c5fd; /* azul hielo: visible sobre fondos claros y oscuros */
   text-shadow: 0 0 4px rgba(255, 255, 255, 0.9);
   user-select: none;
   animation-name: nevada-caer;
   animation-timing-function: linear;
-  animation-iteration-count: infinite;
+  animation-iteration-count: 1; /* cae una sola vez */
+  animation-fill-mode: both;
   will-change: transform;
 }
 
 @keyframes nevada-caer {
   0% {
+    opacity: var(--opacidad);
     transform: translate3d(0, 0, 0) rotate(0deg);
   }
   50% {
     transform: translate3d(var(--deriva), 52vh, 0) rotate(180deg);
   }
+  85% {
+    opacity: var(--opacidad);
+  }
   100% {
+    opacity: 0;
     transform: translate3d(0, 106vh, 0) rotate(360deg);
   }
 }
 
 /* Con "reducir movimiento" (o animaciones de Windows apagadas):
-   copos quietos repartidos por la pantalla, sin animación. */
+   copos quietos repartidos por la pantalla que se desvanecen solos. */
 @media (prefers-reduced-motion: reduce) {
   .nevada-copo {
-    animation: none;
     top: var(--top-quieto);
+    animation-name: nevada-desvanecer;
+    animation-duration: 6s !important;
+    animation-delay: 0s !important;
+  }
+}
+
+@keyframes nevada-desvanecer {
+  0%,
+  70% {
+    opacity: var(--opacidad);
+  }
+  100% {
+    opacity: 0;
   }
 }

@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import './NevadaNavidad.css';
 
 // Nevada sutil de temporada: solo del 1 de diciembre al 6 de enero.
@@ -8,8 +8,23 @@ function esTemporadaNavidad(fecha = new Date()) {
 }
 
 const CANTIDAD_COPOS = 16;
+const CLAVE_SESION = 'gs_nevada_vista';
+// Duración total de la nevada (máx. retraso + máx. caída) antes de quitarla.
+const DURACION_TOTAL_MS = 16000;
+
+function yaSeMostro() {
+  try {
+    return sessionStorage.getItem(CLAVE_SESION) === '1';
+  } catch {
+    return false;
+  }
+}
 
 export default function NevadaNavidad() {
+  // Solo una vez por sesión: al abrir la plataforma cae una vez y desaparece.
+  const [visible] = useState(() => esTemporadaNavidad() && !yaSeMostro());
+  const [terminada, setTerminada] = useState(false);
+
   const copos = useMemo(
     () =>
       Array.from({ length: CANTIDAD_COPOS }, (_, i) => ({
@@ -17,15 +32,26 @@ export default function NevadaNavidad() {
         left: `${Math.random() * 100}%`,
         top: `${4 + Math.random() * 90}%`, // posición fija si se reduce el movimiento
         size: `${14 + Math.random() * 9}px`,
-        duration: `${14 + Math.random() * 12}s`,
-        delay: `${-Math.random() * 26}s`,
+        duration: `${8 + Math.random() * 4}s`,
+        delay: `${Math.random() * 4}s`,
         drift: `${(Math.random() - 0.5) * 80}px`,
         opacity: 0.55 + Math.random() * 0.35,
       })),
     []
   );
 
-  if (!esTemporadaNavidad()) return null;
+  useEffect(() => {
+    if (!visible) return undefined;
+    try {
+      sessionStorage.setItem(CLAVE_SESION, '1');
+    } catch {
+      /* sin sessionStorage: se muestra igual, una vez por carga */
+    }
+    const t = setTimeout(() => setTerminada(true), DURACION_TOTAL_MS);
+    return () => clearTimeout(t);
+  }, [visible]);
+
+  if (!visible || terminada) return null;
 
   return (
     <div className="nevada-navidad" aria-hidden="true">
@@ -38,7 +64,7 @@ export default function NevadaNavidad() {
             fontSize: c.size,
             animationDuration: c.duration,
             animationDelay: c.delay,
-            opacity: c.opacity,
+            '--opacidad': c.opacity,
             '--deriva': c.drift,
             '--top-quieto': c.top,
           }}
