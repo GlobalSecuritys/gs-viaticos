@@ -273,7 +273,7 @@ export function prepararDatosTorta(items) {
     let colorIdx = 0;
     return listaFinal.map((it, idx) => {
         const esOtros = it.nombre?.toLowerCase() === 'otros';
-        const color = esOtros ? COLOR_OTROS : PALETA[colorIdx++ % PALETA.length];
+        const color = it.color || (esOtros ? COLOR_OTROS : PALETA[colorIdx++ % PALETA.length]);
         const pctDec = (decimosFinales[idx] / 10).toFixed(1);
 
         return {

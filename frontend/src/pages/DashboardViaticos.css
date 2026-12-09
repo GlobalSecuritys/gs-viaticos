@@ -431,6 +431,13 @@
 }
 
 /* Sección Estados de viáticos y tasa de rechazo */
+.dv-estados-header-right {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    flex-wrap: wrap;
+}
+
 .dv-title-row {
     display: flex;
     align-items: center;

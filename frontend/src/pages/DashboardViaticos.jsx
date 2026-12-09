@@ -66,6 +66,7 @@ export default function DashboardViaticos() {
     const [tipoConcepto, setTipoConcepto] = useState('barras');
     const [tipoTecnico, setTipoTecnico] = useState('barras');
     const [tipoCiudad, setTipoCiudad] = useState('barras');
+    const [tipoEstados, setTipoEstados] = useState('barras');
 
     async function cargar() {
         setCargando(true);
@@ -94,6 +95,14 @@ export default function DashboardViaticos() {
             monto: periodo === 'historico' ? c.historico : c.periodo,
         }));
     }, [vista?.conceptos, periodo]);
+
+    const datosEstadosTorta = useMemo(() => {
+        return (vista?.estados || []).map((e) => ({
+            nombre: e.label,
+            monto: e.monto,
+            color: e.color,
+        }));
+    }, [vista?.estados]);
 
     if (user && user.rol !== 'superadmin') {
         return <Navigate to="/seleccion-modulo" replace />;
@@ -483,37 +492,68 @@ export default function DashboardViaticos() {
                                             </div>
                                             <p className="aud-panel-sub">Distribución del dinero por estado · {etiquetaPeriodo}</p>
                                         </div>
-                                        <div className="dv-tasa">
-                                            {vista.tasaRechazo === null ? (
-                                                <span className="dv-tasa-valor">—</span>
-                                            ) : (
-                                                <>
-                                                    <span className="dv-tasa-valor">
-                                                        {vista.tasaRechazo.toFixed(1)} %{' '}
-                                                        <span className="dv-tasa-frase">del dinero reportado fue rechazado</span>
-                                                    </span>
-                                                    <span className="dv-tasa-label">
-                                                        calculado sobre {formatCOP(vista.baseTasaRechazo)} (cerradas + activas + rechazado · {vista.cantRechazados} rechazado(s), {formatCOP(vista.rechazado)})
-                                                    </span>
-                                                </>
-                                            )}
+                                        <div className="dv-estados-header-right">
+                                            <div className="dv-tasa">
+                                                {vista.tasaRechazo === null ? (
+                                                    <span className="dv-tasa-valor">—</span>
+                                                ) : (
+                                                    <>
+                                                        <span className="dv-tasa-valor">
+                                                            {vista.tasaRechazo.toFixed(1)} %{' '}
+                                                            <span className="dv-tasa-frase">del dinero reportado fue rechazado</span>
+                                                        </span>
+                                                        <span className="dv-tasa-label">
+                                                            calculado sobre {formatCOP(vista.baseTasaRechazo)} (cerradas + activas + rechazado · {vista.cantRechazados} rechazado(s), {formatCOP(vista.rechazado)})
+                                                        </span>
+                                                    </>
+                                                )}
+                                            </div>
+                                            <div className="dv-chart-switcher">
+                                                <button
+                                                    type="button"
+                                                    className={`dv-chart-btn ${tipoEstados === 'barras' ? 'dv-chart-btn--active' : ''}`}
+                                                    onClick={() => setTipoEstados('barras')}
+                                                >
+                                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                                                        <line x1="18" y1="20" x2="18" y2="10" />
+                                                        <line x1="12" y1="20" x2="12" y2="4" />
+                                                        <line x1="6" y1="20" x2="6" y2="14" />
+                                                    </svg>
+                                                    Barras
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    className={`dv-chart-btn ${tipoEstados === 'torta' ? 'dv-chart-btn--active' : ''}`}
+                                                    onClick={() => setTipoEstados('torta')}
+                                                >
+                                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                                                        <path d="M21.21 15.89A10 10 0 1 1 8 2.83" />
+                                                        <path d="M22 12A10 10 0 0 0 12 2v10z" />
+                                                    </svg>
+                                                    Torta
+                                                </button>
+                                            </div>
                                         </div>
                                     </div>
                                     {vista.estados.length === 0 ? (
                                         <p className="dv-vacio">Sin gasto en el periodo.</p>
                                     ) : (
                                         <>
-                                            <ResponsiveContainer width="100%" height={Math.max(160, vista.estados.length * 46)}>
-                                                <BarChart data={vista.estados} layout="vertical" margin={{ top: 0, right: 16, left: 8, bottom: 0 }}>
-                                                    <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#E2E8F0" />
-                                                    <XAxis type="number" tickFormatter={formatCOPCompact} tick={{ fontSize: 11, fill: '#64748B' }} />
-                                                    <YAxis type="category" dataKey="label" width={220} tick={{ fontSize: 11, fill: '#334155' }} />
-                                                    <Tooltip content={<TooltipCOP />} />
-                                                    <Bar dataKey="monto" name="Monto" radius={[0, 4, 4, 0]}>
-                                                        {vista.estados.map((e) => <Cell key={e.id} fill={e.color} />)}
-                                                    </Bar>
-                                                </BarChart>
-                                            </ResponsiveContainer>
+                                            {tipoEstados === 'barras' ? (
+                                                <ResponsiveContainer width="100%" height={Math.max(160, vista.estados.length * 46)}>
+                                                    <BarChart data={vista.estados} layout="vertical" margin={{ top: 0, right: 16, left: 8, bottom: 0 }}>
+                                                        <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#E2E8F0" />
+                                                        <XAxis type="number" tickFormatter={formatCOPCompact} tick={{ fontSize: 11, fill: '#64748B' }} />
+                                                        <YAxis type="category" dataKey="label" width={220} tick={{ fontSize: 11, fill: '#334155' }} />
+                                                        <Tooltip content={<TooltipCOP />} />
+                                                        <Bar dataKey="monto" name="Monto" radius={[0, 4, 4, 0]}>
+                                                            {vista.estados.map((e) => <Cell key={e.id} fill={e.color} />)}
+                                                        </Bar>
+                                                    </BarChart>
+                                                </ResponsiveContainer>
+                                            ) : (
+                                                <GraficoTorta datos={datosEstadosTorta} />
+                                            )}
 
                                             <div className="dv-estados-table-wrap">
                                                 <table className="dv-estados-table">
