@@ -13,11 +13,34 @@ export const LABEL_CONCEPTO = {
 };
 
 export const ESTADOS = [
-    { id: 'aprobado', label: 'Aprobado (vivo)', color: '#059669' },
-    { id: 'pendiente', label: 'Pendiente (vivo)', color: '#D97706' },
-    { id: 'archivado_no_rechazado', label: 'Archivado no rechazado', color: '#1D63C8' },
-    { id: 'archivado_estado_desconocido', label: 'Archivado sin estado registrado', color: '#94A3B8' },
-    { id: 'rechazado', label: 'Rechazado', color: '#DC2626' },
+    {
+        id: 'archivado_aprobado',
+        label: 'Aprobado – asignaciones cerradas',
+        descripcion: 'Dinero de asignaciones ya legalizadas y cerradas; todos sus viáticos fueron aprobados.',
+        color: '#1D63C8',
+        esGasto: true,
+    },
+    {
+        id: 'aprobado',
+        label: 'Aprobado – asignaciones activas',
+        descripcion: 'Viáticos revisados y aprobados dentro de asignaciones que aún siguen abiertas.',
+        color: '#059669',
+        esGasto: true,
+    },
+    {
+        id: 'pendiente',
+        label: 'Pendiente por aprobar',
+        descripcion: 'Viáticos registrados por los técnicos que esperan revisión del administrador.',
+        color: '#D97706',
+        esGasto: true,
+    },
+    {
+        id: 'rechazado',
+        label: 'Rechazado',
+        descripcion: 'Viáticos no aprobados; se muestran aparte porque no suman al gasto total.',
+        color: '#DC2626',
+        esGasto: false,
+    },
 ];
 
 /* ─────────────────────────── Formato ─────────────────────────── */
@@ -87,17 +110,30 @@ export function construirVista(data, periodo) {
             ciudades[c.ciudad].monto += c.monto;
         });
         Object.entries(m.estados).forEach(([e, v]) => {
-            estados[e] = estados[e] || { monto: 0, cantidad: 0 };
-            estados[e].monto += v.monto;
-            estados[e].cantidad += v.cantidad;
+            const clave = (e === 'archivado_no_rechazado' || e === 'archivado_estado_desconocido')
+                ? 'archivado_aprobado'
+                : e;
+            estados[clave] = estados[clave] || { monto: 0, cantidad: 0 };
+            estados[clave].monto += v.monto;
+            estados[clave].cantidad += v.cantidad || 0;
         });
     });
 
     const montoEstado = (e) => estados[e]?.monto || 0;
+    const cantEstado = (e) => estados[e]?.cantidad || 0;
+    const cerradas = montoEstado('archivado_aprobado');
+    const aprobadoActivo = montoEstado('aprobado');
+    const pendiente = montoEstado('pendiente');
     const rechazado = montoEstado('rechazado');
-    // Tasa por monto, solo sobre lo que tiene estado conocido
-    const baseConocida = montoEstado('aprobado') + montoEstado('pendiente') + montoEstado('archivado_no_rechazado') + rechazado;
-    const tasaRechazo = baseConocida > 0 ? (rechazado / baseConocida) * 100 : null;
+
+    const totalGastoEstados = cerradas + aprobadoActivo + pendiente;
+    const totalCantEstados = cantEstado('archivado_aprobado') + cantEstado('aprobado') + cantEstado('pendiente');
+    // Tasa por monto sobre todo lo reportado (cerradas + activas + rechazado)
+    const baseTasaRechazo = totalGastoEstados + rechazado;
+    const tasaRechazo = baseTasaRechazo > 0 ? (rechazado / baseTasaRechazo) * 100 : null;
+    const diferenciaKpi = periodo === 'historico'
+        ? Math.round(((data.total_gasto || 0) - totalGastoEstados) * 100) / 100
+        : 0;
 
     // Evolución mensual + proyección continuando la línea
     const p = data.proyeccion;
@@ -132,13 +168,27 @@ export function construirVista(data, periodo) {
     const previo = porMes[mesAnterior(data.mes_actual)]?.gasto || 0;
     const variacion = previo > 0 ? ((actual - previo) / previo) * 100 : null;
 
+    const estadosLista = ESTADOS.map((e) => {
+        const monto = montoEstado(e.id);
+        const cantidad = cantEstado(e.id);
+        const porcentaje = e.esGasto
+            ? (totalGastoEstados > 0 ? (monto / totalGastoEstados) * 100 : 0)
+            : (baseTasaRechazo > 0 ? (monto / baseTasaRechazo) * 100 : 0);
+        return { ...e, monto, cantidad, porcentaje };
+    }).filter((e) => e.monto > 0);
+
     return {
         seleccion,
         conceptos,
         tecnicos: topN(tecnicos),
         ciudades: topN(ciudades),
-        estados: ESTADOS.map((e) => ({ ...e, monto: montoEstado(e.id), cantidad: estados[e.id]?.cantidad || 0 }))
-            .filter((e) => e.monto > 0),
+        estados: estadosLista,
+        estadosGasto: estadosLista.filter((e) => e.esGasto),
+        estadoRechazado: estadosLista.find((e) => e.id === 'rechazado') || null,
+        totalGastoEstados,
+        totalCantEstados,
+        baseTasaRechazo,
+        diferenciaKpi,
         rechazado,
         cantRechazados: estados.rechazado?.cantidad || 0,
         tasaRechazo,

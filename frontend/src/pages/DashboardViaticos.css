@@ -76,64 +76,6 @@
     color: #334155;
 }
 
-.dv-confianza {
-    font-size: 0.72rem;
-    font-weight: 800;
-    padding: 0.25rem 0.6rem;
-    border-radius: 999px;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-}
-
-.dv-confianza--baja {
-    background: #FEF3C7;
-    color: #92400E;
-}
-
-.dv-confianza--media {
-    background: #DBEAFE;
-    color: #1E40AF;
-}
-
-.dv-metodo {
-    margin-top: 0.75rem;
-    font-size: 0.78rem;
-    color: var(--color-text-secondary);
-    line-height: 1.5;
-}
-
-.dv-metodo p {
-    margin: 0 0 0.4rem;
-}
-
-.dv-semanas {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 0.5rem;
-    margin-top: 0.6rem;
-}
-
-.dv-semana {
-    display: flex;
-    flex-direction: column;
-    gap: 0.15rem;
-    padding: 0.5rem 0.6rem;
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-md);
-    background: var(--color-bg-tertiary);
-}
-
-.dv-semana-fechas {
-    font-size: 0.7rem;
-    color: var(--color-text-muted);
-}
-
-.dv-semana-rango {
-    font-size: 0.8rem;
-    font-weight: 800;
-    color: var(--color-text);
-}
-
 .dv-nota {
     margin: 0.6rem 0 0;
     font-size: 0.74rem;
@@ -166,10 +108,6 @@
 }
 
 @media (max-width: 900px) {
-    .dv-semanas {
-        grid-template-columns: repeat(2, 1fr);
-    }
-
     .dv-tasa {
         align-items: flex-start;
     }
@@ -490,5 +428,149 @@
     .dv-donut-chart-container {
         max-width: 260px;
     }
+}
+
+/* Sección Estados de viáticos y tasa de rechazo */
+.dv-title-row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+}
+
+.dv-info-tip {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    font-size: 0.78rem;
+    font-weight: 700;
+    color: #2563EB;
+    background: #EFF6FF;
+    border: 1px solid #BFDBFE;
+    cursor: help;
+    outline: none;
+    flex-shrink: 0;
+}
+
+.dv-info-tooltip {
+    position: absolute;
+    left: 50%;
+    bottom: calc(100% + 8px);
+    transform: translateX(-50%);
+    width: 300px;
+    padding: 0.65rem 0.8rem;
+    border-radius: 8px;
+    background: #0F172A;
+    color: #F8FAFC;
+    font-size: 0.75rem;
+    font-weight: 400;
+    line-height: 1.45;
+    box-shadow: 0 8px 20px rgba(15, 23, 42, 0.25);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity 0.15s ease, visibility 0.15s ease;
+    z-index: 30;
+}
+
+.dv-info-tip:hover .dv-info-tooltip,
+.dv-info-tip:focus-visible .dv-info-tooltip {
+    opacity: 1;
+    visibility: visible;
+}
+
+.dv-tasa-frase {
+    font-size: 0.9rem;
+    font-weight: 700;
+    color: var(--color-text);
+}
+
+.dv-estados-table-wrap {
+    margin-top: 1rem;
+    overflow-x: auto;
+}
+
+.dv-estados-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.82rem;
+}
+
+.dv-estados-table th {
+    text-align: left;
+    font-size: 0.73rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--color-text-muted);
+    padding: 0.55rem 0.7rem;
+    border-bottom: 1px solid #E2E8F0;
+    background: #F8FAFC;
+    white-space: nowrap;
+}
+
+.dv-estados-table td {
+    padding: 0.6rem 0.7rem;
+    border-bottom: 1px solid #F1F5F9;
+    color: #334155;
+    vertical-align: middle;
+}
+
+.dv-estados-table th.dv-num,
+.dv-estados-table td.dv-num {
+    text-align: right;
+    white-space: nowrap;
+}
+
+.dv-monto {
+    font-weight: 700;
+    color: #0F172A;
+}
+
+.dv-estado-cell {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-weight: 600;
+    color: #0F172A;
+    white-space: nowrap;
+}
+
+.dv-estado-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    flex-shrink: 0;
+}
+
+.dv-estado-desc {
+    color: #64748B;
+    font-size: 0.78rem;
+}
+
+.dv-estados-total td {
+    font-weight: 800;
+    color: #0F172A;
+    background: #F8FAFC;
+    border-top: 2px solid #CBD5E1;
+    border-bottom: 1px solid #E2E8F0;
+}
+
+.dv-estados-rechazado td {
+    background: #FEF2F2;
+    color: #991B1B;
+    border-bottom: none;
+}
+
+.dv-estados-rechazado .dv-estado-cell,
+.dv-estados-rechazado .dv-monto {
+    color: #991B1B;
+}
+
+.dv-estados-rechazado .dv-estado-desc {
+    color: #B91C1C;
 }
 

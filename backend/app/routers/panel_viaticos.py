@@ -626,6 +626,7 @@ _SQL_DASH_ARCHIVO = text("""
     SELECT m.key AS mes, e.tecnico_id, u.nombre, e.ciudad,
            coalesce((e.resumen_mensual->>'estado_conocido')::boolean, false) AS estado_conocido,
            sum(x.g) AS gasto,
+           coalesce(sum(cnt.cant_nr), 0) AS cant_no_rechazados,
            sum(x.r) AS rechazado,
            sum(x.cr) AS cant_rechazados,
            sum(e.total_hospedaje * y.f) AS hospedaje,
@@ -637,6 +638,12 @@ _SQL_DASH_ARCHIVO = text("""
     FROM estadisticas_asignaciones_archivadas e
     JOIN usuarios u ON u.id = e.tecnico_id
     LEFT JOIN LATERAL json_each(e.resumen_mensual->'meses') m ON true
+    LEFT JOIN LATERAL (
+        SELECT count(*) AS cant_nr
+        FROM json_array_elements(coalesce(e.desglose_viaticos, '[]'::json)) dv
+        WHERE substring(dv->>'fecha' from 1 for 7) = m.key
+          AND coalesce(dv->>'estado', '') <> 'rechazado'
+    ) cnt ON m.key IS NOT NULL
     CROSS JOIN LATERAL (
         SELECT CASE WHEN m.key IS NULL THEN e.total_gastado
                     ELSE (m.value->>'gasto')::numeric END AS g,
@@ -823,8 +830,9 @@ def dashboard_viaticos(
         m = mes_de(r["mes"])
         m["gasto"] += gasto
         m["gasto_archivo"] += gasto
+        cant_nr = int(r["cant_no_rechazados"] or 0)
+        _sumar(m["estados"], "archivado_aprobado", gasto, cant_nr)
         if r["estado_conocido"]:
-            _sumar(m["estados"], "archivado_no_rechazado", gasto)
             if r["rechazado"]:
                 rech, cant_rech = float(r["rechazado"]), int(r["cant_rechazados"] or 0)
                 m["rechazado"] += rech
@@ -832,7 +840,6 @@ def dashboard_viaticos(
                 _sumar(m["estados"], ESTADO_NO_COMPUTA_GASTO, rech, cant_rech)
         else:
             m["gasto_archivo_estado_desconocido"] += gasto
-            _sumar(m["estados"], "archivado_estado_desconocido", gasto)
         for c in CONCEPTOS:
             m["conceptos"][c] += float(r[c] or 0)
         _sumar(m["tecnicos"], (r["tecnico_id"], r["nombre"]), gasto)

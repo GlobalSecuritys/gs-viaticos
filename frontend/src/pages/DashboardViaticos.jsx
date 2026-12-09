@@ -1,14 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
 import {
-    Area,
     Bar,
     BarChart,
     CartesianGrid,
     Cell,
-    ComposedChart,
     Legend,
-    Line,
     Pie,
     PieChart,
     ResponsiveContainer,
@@ -23,7 +20,6 @@ import {
     etiquetaMes,
     formatCOP,
     formatCOPCompact,
-    formatFecha,
     mesAnterior,
     prepararDatosTorta,
 } from '../utils/dashboardViaticos';
@@ -241,57 +237,6 @@ export default function DashboardViaticos() {
                             </div>
 
                             <div className="aud-charts-stack">
-                                {/* 1. EVOLUCIÓN MENSUAL + PROYECCIÓN */}
-                                <div className="aud-panel-card">
-                                    <div className="aud-panel-header">
-                                        <div>
-                                            <h2 className="aud-panel-title">📅 Evolución mensual desde el día cero</h2>
-                                            <p className="aud-panel-sub">
-                                                Gasto por mes de la fecha de cada viático · la línea punteada es la proyección con su banda mínimo/máximo
-                                            </p>
-                                        </div>
-                                        {p && <span className={`dv-confianza dv-confianza--${p.confianza}`}>Confianza {p.confianza}</span>}
-                                    </div>
-                                    <div className="aud-chart-container">
-                                        <ResponsiveContainer width="100%" height={300}>
-                                            <ComposedChart data={vista.evolucion} margin={{ top: 10, right: 16, left: 4, bottom: 0 }}>
-                                                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#E2E8F0" />
-                                                <XAxis dataKey="etiqueta" tick={{ fontSize: 11, fill: '#64748B' }} tickLine={false} />
-                                                <YAxis tickFormatter={formatCOPCompact} tick={{ fontSize: 11, fill: '#64748B' }} tickLine={false} width={62} />
-                                                <Tooltip content={<TooltipCOP />} />
-                                                <Legend wrapperStyle={{ fontSize: 12 }} />
-                                                <Area dataKey="banda" name="Banda proyección" stroke="none" fill="#93C5FD" fillOpacity={0.35} connectNulls />
-                                                <Line dataKey="real" name="Gasto real" stroke="#1D63C8" strokeWidth={2.5} dot={{ r: 4 }} connectNulls={false} />
-                                                <Line dataKey="proyeccion" name="Proyección" stroke="#1D63C8" strokeDasharray="6 4" strokeWidth={2} dot={{ r: 3 }} connectNulls />
-                                            </ComposedChart>
-                                        </ResponsiveContainer>
-                                    </div>
-                                    {p && (
-                                        <div className="dv-metodo">
-                                            <p>
-                                                <strong>Cómo se calcula:</strong> ritmo diario de cada mes (gasto del mes ÷ días con datos).
-                                                Central = 60 % del ritmo del mes en curso ({formatCOP(p.ritmo_diario_actual)}/día) + 40 % del mes anterior
-                                                ({p.ritmo_diario_mes_anterior ? `${formatCOP(p.ritmo_diario_mes_anterior)}/día` : 'sin datos'}).
-                                                La banda va del menor al mayor de esos ritmos, con un ancho mínimo de ±{p.margen_minimo_pct} %.
-                                                {p.tendencia_pct !== null && ` Tendencia: ${p.tendencia_pct >= 0 ? '+' : ''}${p.tendencia_pct} % frente al mes anterior.`}
-                                            </p>
-                                            <p>
-                                                Se usa el ritmo por mes y no por semana porque las carpetas archivadas solo conservan el gasto mensual.
-                                                {p.confianza === 'baja' && ` Confianza baja: hay ${p.dias_historia} días de historia (menos de 3 meses).`}
-                                                {' '}El mes en curso puede subir aún por viáticos que se cargan con retraso.
-                                            </p>
-                                            <div className="dv-semanas">
-                                                {p.semanas.map((s) => (
-                                                    <div key={s.desde} className="dv-semana">
-                                                        <span className="dv-semana-fechas">{formatFecha(s.desde)} – {formatFecha(s.hasta)}</span>
-                                                        <span className="dv-semana-rango">{formatCOPCompact(s.minimo)} – {formatCOPCompact(s.maximo)}</span>
-                                                    </div>
-                                                ))}
-                                            </div>
-                                        </div>
-                                    )}
-                                </div>
-
                                 {/* ── BANNER RESUMEN DE GASTOS ── */}
                                 <div className="dv-section-banner">
                                     <div className="dv-section-banner-info">
@@ -527,35 +472,108 @@ export default function DashboardViaticos() {
                                 <div className="aud-panel-card">
                                     <div className="aud-panel-header">
                                         <div>
-                                            <h2 className="aud-panel-title">📋 Estados de viáticos y tasa de rechazo</h2>
-                                            <p className="aud-panel-sub">Monto por estado · {etiquetaPeriodo}</p>
+                                            <div className="dv-title-row">
+                                                <h2 className="aud-panel-title">📋 Estados de viáticos y tasa de rechazo</h2>
+                                                <span className="dv-info-tip" tabIndex={0} aria-label="Cómo leer esta sección">
+                                                    ⓘ
+                                                    <span className="dv-info-tooltip" role="tooltip">
+                                                        Muestra en qué estado está el dinero reportado: asignaciones cerradas (ya aprobadas), aprobados activos, pendientes por revisar y rechazados (aparte, no suman al gasto).
+                                                    </span>
+                                                </span>
+                                            </div>
+                                            <p className="aud-panel-sub">Distribución del dinero por estado · {etiquetaPeriodo}</p>
                                         </div>
                                         <div className="dv-tasa">
-                                            <span className="dv-tasa-valor">
-                                                {vista.tasaRechazo === null ? '—' : `${vista.tasaRechazo.toFixed(1)} %`}
-                                            </span>
-                                            <span className="dv-tasa-label">
-                                                tasa de rechazo (por monto) · {vista.cantRechazados} rechazado(s), {formatCOP(vista.rechazado)}
-                                            </span>
+                                            {vista.tasaRechazo === null ? (
+                                                <span className="dv-tasa-valor">—</span>
+                                            ) : (
+                                                <>
+                                                    <span className="dv-tasa-valor">
+                                                        {vista.tasaRechazo.toFixed(1)} %{' '}
+                                                        <span className="dv-tasa-frase">del dinero reportado fue rechazado</span>
+                                                    </span>
+                                                    <span className="dv-tasa-label">
+                                                        calculado sobre {formatCOP(vista.baseTasaRechazo)} (cerradas + activas + rechazado · {vista.cantRechazados} rechazado(s), {formatCOP(vista.rechazado)})
+                                                    </span>
+                                                </>
+                                            )}
                                         </div>
                                     </div>
-                                    <ResponsiveContainer width="100%" height={Math.max(160, vista.estados.length * 46)}>
-                                        <BarChart data={vista.estados} layout="vertical" margin={{ top: 0, right: 16, left: 8, bottom: 0 }}>
-                                            <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#E2E8F0" />
-                                            <XAxis type="number" tickFormatter={formatCOPCompact} tick={{ fontSize: 11, fill: '#64748B' }} />
-                                            <YAxis type="category" dataKey="label" width={170} tick={{ fontSize: 11, fill: '#334155' }} />
-                                            <Tooltip content={<TooltipCOP />} />
-                                            <Bar dataKey="monto" name="Monto" radius={[0, 4, 4, 0]}>
-                                                {vista.estados.map((e) => <Cell key={e.id} fill={e.color} />)}
-                                            </Bar>
-                                        </BarChart>
-                                    </ResponsiveContainer>
-                                    <p className="dv-nota">
-                                        Rechazados registrados desde {formatFecha(data.fecha_inicio_estado_archivo)} de {data.fecha_inicio_estado_archivo.slice(0, 4)}; antes no se guardaba el estado.
-                                        {data.gasto_archivo_estado_desconocido > 0 && (
-                                            <> {formatCOP(data.gasto_archivo_estado_desconocido)} del gasto archivado no tiene estado registrado y puede incluir rechazados; no entra en la tasa de rechazo.</>
-                                        )}
-                                    </p>
+                                    {vista.estados.length === 0 ? (
+                                        <p className="dv-vacio">Sin gasto en el periodo.</p>
+                                    ) : (
+                                        <>
+                                            <ResponsiveContainer width="100%" height={Math.max(160, vista.estados.length * 46)}>
+                                                <BarChart data={vista.estados} layout="vertical" margin={{ top: 0, right: 16, left: 8, bottom: 0 }}>
+                                                    <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#E2E8F0" />
+                                                    <XAxis type="number" tickFormatter={formatCOPCompact} tick={{ fontSize: 11, fill: '#64748B' }} />
+                                                    <YAxis type="category" dataKey="label" width={220} tick={{ fontSize: 11, fill: '#334155' }} />
+                                                    <Tooltip content={<TooltipCOP />} />
+                                                    <Bar dataKey="monto" name="Monto" radius={[0, 4, 4, 0]}>
+                                                        {vista.estados.map((e) => <Cell key={e.id} fill={e.color} />)}
+                                                    </Bar>
+                                                </BarChart>
+                                            </ResponsiveContainer>
+
+                                            <div className="dv-estados-table-wrap">
+                                                <table className="dv-estados-table">
+                                                    <thead>
+                                                        <tr>
+                                                            <th>Estado</th>
+                                                            <th>Qué significa</th>
+                                                            <th className="dv-num">N.º de viáticos</th>
+                                                            <th className="dv-num">Monto (COP)</th>
+                                                            <th className="dv-num">% del total</th>
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody>
+                                                        {vista.estadosGasto.map((e) => (
+                                                            <tr key={e.id}>
+                                                                <td>
+                                                                    <span className="dv-estado-cell">
+                                                                        <span className="dv-estado-dot" style={{ backgroundColor: e.color }} />
+                                                                        {e.label}
+                                                                    </span>
+                                                                </td>
+                                                                <td className="dv-estado-desc">{e.descripcion}</td>
+                                                                <td className="dv-num">{e.cantidad.toLocaleString('es-CO')}</td>
+                                                                <td className="dv-num dv-monto">{formatCOP(e.monto)}</td>
+                                                                <td className="dv-num">{e.porcentaje.toFixed(1)} %</td>
+                                                            </tr>
+                                                        ))}
+                                                    </tbody>
+                                                    <tfoot>
+                                                        <tr className="dv-estados-total">
+                                                            <td>TOTAL GASTO</td>
+                                                            <td className="dv-estado-desc">Suma del gasto válido (cerradas + aprobados activos + pendientes)</td>
+                                                            <td className="dv-num">{vista.totalCantEstados.toLocaleString('es-CO')}</td>
+                                                            <td className="dv-num dv-monto">{formatCOP(vista.totalGastoEstados)}</td>
+                                                            <td className="dv-num">{vista.totalGastoEstados > 0 ? '100.0 %' : '—'}</td>
+                                                        </tr>
+                                                        {vista.estadoRechazado && (
+                                                            <tr className="dv-estados-rechazado">
+                                                                <td>
+                                                                    <span className="dv-estado-cell">
+                                                                        <span className="dv-estado-dot" style={{ backgroundColor: vista.estadoRechazado.color }} />
+                                                                        {vista.estadoRechazado.label} (aparte)
+                                                                    </span>
+                                                                </td>
+                                                                <td className="dv-estado-desc">{vista.estadoRechazado.descripcion}</td>
+                                                                <td className="dv-num">{vista.estadoRechazado.cantidad.toLocaleString('es-CO')}</td>
+                                                                <td className="dv-num dv-monto">{formatCOP(vista.estadoRechazado.monto)}</td>
+                                                                <td className="dv-num">No suma</td>
+                                                            </tr>
+                                                        )}
+                                                    </tfoot>
+                                                </table>
+                                                {Math.abs(vista.diferenciaKpi) >= 1 && (
+                                                    <p className="dv-nota">
+                                                        Diferencia de {formatCOP(vista.diferenciaKpi)} frente al KPI &ldquo;Gasto total desde el día cero&rdquo; ({formatCOP(data.total_gasto)}): corresponde a carpetas cerradas sin mes asignado en el resumen histórico.
+                                                    </p>
+                                                )}
+                                            </div>
+                                        </>
+                                    )}
                                 </div>
                             </div>
                         </>
