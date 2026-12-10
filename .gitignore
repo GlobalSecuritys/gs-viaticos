@@ -15,3 +15,7 @@ dist/
 ~$*
 backend/data/inventario_vivo/
 *_BACKUP_OLD.xlsx
+
+# Excel de Comware: el inventario vive en la BD; el archivo solo se usa para cargas manuales
+backend/data/migracion_inventario/COMWARE_*.xlsx
+backend/data/cargas_excel/

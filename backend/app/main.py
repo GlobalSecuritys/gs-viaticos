@@ -31,6 +31,7 @@ from app.models.talento_humano import (
     EmpleadoEvaluacion,
 )
 from app.services.inventario_esquema import asegurar_esquema_inventario
+from app.services.inventario_excel_carga import asegurar_esquema_cargas_excel
 from app.models.calidad_procesos import (
     ProcesoCalidad,
     ProcesoCalidadResponsable,
@@ -255,6 +256,11 @@ def _asegurar_inventario() -> None:
             print(f"[STARTUP] Esquema inventario asegurado: {renombradas}")
     except Exception as e:
         print(f"[STARTUP] Advertencia al preparar las tablas de inventario: {e}")
+    try:
+        # Carga de Excel sin respaldo (columnas de respaldo fuera, estado de aplicación en el token)
+        asegurar_esquema_cargas_excel(engine)
+    except Exception as e:
+        print(f"[STARTUP] Advertencia al preparar las tablas de carga Excel: {e}")
 
 def _migrar_rol_admin_a_superadmin(db) -> None:
     """

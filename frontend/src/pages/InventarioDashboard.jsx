@@ -17,8 +17,9 @@ import {
 } from 'recharts';
 import { useAuth } from '../context/AuthContext';
 import { esAdministradorSeccion, tieneAccesoSeccion } from '../utils/permisos';
-import { formatApiError } from '../utils/formatError';
-import { obtenerDashboardPlanilla } from '../services/inventario';
+import { motivoErrorApi } from '../utils/formatError';
+import { descargarInformePdf, obtenerDashboardPlanilla, obtenerInfoPlanilla } from '../services/inventario';
+import SeccionErroresInventario from '../components/inventario/dashboard/SeccionErroresInventario';
 import './InventarioDashboard.css';
 
 const FILTROS_INICIALES = {
@@ -34,22 +35,16 @@ const ALERTA_LABEL = {
   sin_serial_gsb: 'Sin serial GSB',
   salidas_sin_despacho: 'Salida sin despacho',
   fecha_invalida: 'Fecha inválida',
+  salidas_sin_fecha: 'Salida sin fecha',
 };
+
+/** Aviso de un bloque que el backend no pudo calcular (el resto del dashboard sigue). */
+function FalloSeccion({ mensaje }) {
+  return <div className="idb-empty idb-empty--error">⚠ {mensaje || 'No se pudo calcular esta sección.'}</div>;
+}
 
 function fmtNum(n) {
   return Number(n || 0).toLocaleString('es-CO');
-}
-
-function fmtFechaHoraFija(iso, fallback = 'Sin registro') {
-  if (!iso) return fallback;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return fallback;
-  const dd = String(d.getDate()).padStart(2, '0');
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const yyyy = d.getFullYear();
-  const hh = String(d.getHours()).padStart(2, '0');
-  const min = String(d.getMinutes()).padStart(2, '0');
-  return `${dd}/${mm}/${yyyy} ${hh}:${min}`;
 }
 
 export default function InventarioDashboard() {
@@ -67,11 +62,29 @@ export default function InventarioDashboard() {
   const [cargando, setCargando] = useState(true);
   const [refrescando, setRefrescando] = useState(false);
   const [error, setError] = useState('');
+  // Nombre y color se cargan aparte: el encabezado se ve bien aunque falle el cálculo
+  const [infoPlanilla, setInfoPlanilla] = useState(null);
 
   const [granTiempo, setGranTiempo] = useState('mes'); // 'mes' | 'semana'
   const [verTodosProductos, setVerTodosProductos] = useState(false);
   const [tecnicoExpandido, setTecnicoExpandido] = useState(null);
   const [filtroAlertaTipo, setFiltroAlertaTipo] = useState('todas');
+  // ↻ también recalcula la sección de errores (forzar)
+  const [recargaErrores, setRecargaErrores] = useState(0);
+  const [descargando, setDescargando] = useState(false);
+  const [avisoInforme, setAvisoInforme] = useState('');
+
+  const descargarInforme = async () => {
+    setDescargando(true);
+    setAvisoInforme('');
+    try {
+      await descargarInformePdf(planillaId, filtros);
+    } catch (err) {
+      setAvisoInforme(motivoErrorApi(err, 'No se pudo generar el informe.', 'El informe'));
+    } finally {
+      setDescargando(false);
+    }
+  };
 
   const cargarDashboard = useCallback(
     async ({ forzar = false, silencioso = false } = {}) => {
@@ -89,7 +102,7 @@ export default function InventarioDashboard() {
         });
         setDatos(resp);
       } catch (err) {
-        setError(formatApiError(err, 'No se pudo cargar el dashboard de la planilla.'));
+        setError(motivoErrorApi(err, 'No se pudo cargar el dashboard de la planilla.', 'El dashboard'));
       } finally {
         setCargando(false);
         setRefrescando(false);
@@ -102,7 +115,20 @@ export default function InventarioDashboard() {
     cargarDashboard();
   }, [cargarDashboard]);
 
-  const colorPlanilla = datos?.planilla?.color_hex || '#2563eb';
+  useEffect(() => {
+    if (!planillaId || !puedeVer) return undefined;
+    let activo = true;
+    obtenerInfoPlanilla(planillaId)
+      .then((info) => activo && setInfoPlanilla(info))
+      .catch(() => {});
+    return () => {
+      activo = false;
+    };
+  }, [planillaId, puedeVer]);
+
+  const planillaHeader = infoPlanilla || datos?.planilla;
+  const colorPlanilla = planillaHeader?.color_hex || '#64748b';
+  const errBloque = datos?.errores || {};
 
   const hayFiltrosActivos = Boolean(
     filtros.desde || filtros.hasta || filtros.producto || filtros.tecnico || filtros.oficina
@@ -180,7 +206,7 @@ export default function InventarioDashboard() {
             <span className="idb-color-sphere" style={{ backgroundColor: colorPlanilla }} />
             <div>
               <h1 className="idb-title">
-                Dashboard · {datos?.planilla?.nombre || `Planilla #${planillaId}`}
+                Dashboard · {planillaHeader?.nombre || `Planilla #${planillaId}`}
               </h1>
               <p className="idb-subtitle">
                 Analítica independiente por planilla · Sin mezcla entre planillas
@@ -190,23 +216,36 @@ export default function InventarioDashboard() {
         </div>
 
         <div className="idb-header-right">
-          {datos?.calculado_en && (
+          {datos?.calculado_en_bogota && (
             <span className="idb-sync-age">
-              Última actualización: {fmtFechaHoraFija(datos.calculado_en)}
+              Calculado: {datos.calculado_en_bogota}
             </span>
           )}
           <button
             type="button"
             className="idb-btn idb-btn--refresh"
-            onClick={() => cargarDashboard({ forzar: true, silencioso: true })}
+            onClick={() => {
+              cargarDashboard({ forzar: true, silencioso: true });
+              setRecargaErrores((n) => n + 1);
+            }}
             disabled={refrescando || cargando}
             title="Recalcular métricas ahora"
           >
             <span className={refrescando ? 'idb-spin' : ''}>↻</span>
             <span>{refrescando ? 'Actualizando...' : 'Actualizar'}</span>
           </button>
+          <button
+            type="button"
+            className="idb-btn idb-btn--refresh"
+            onClick={descargarInforme}
+            disabled={descargando}
+            title={hayFiltrosActivos ? 'Incluye solo lo que muestran los filtros activos' : 'Planilla completa (sin filtros)'}
+          >
+            {descargando ? 'Generando PDF…' : '⬇ Descargar informe (PDF)'}
+          </button>
         </div>
       </header>
+      {avisoInforme ? <div className="idb-empty idb-empty--error">⚠ {avisoInforme}</div> : null}
 
       {/* ── Barra de filtros compartidos ── */}
       <section className="idb-filters-bar" aria-label="Filtros del dashboard">
@@ -278,6 +317,10 @@ export default function InventarioDashboard() {
           </select>
         </div>
 
+        {errBloque.filtros && (
+          <span className="idb-nota">No se pudieron cargar las opciones de filtro.</span>
+        )}
+
         {hayFiltrosActivos && (
           <button
             type="button"
@@ -299,6 +342,7 @@ export default function InventarioDashboard() {
       ) : datos ? (
         <div className="idb-content">
           {/* ═══ 1. KPIs ═══ */}
+          {errBloque.kpis && <FalloSeccion mensaje={`Indicadores principales: ${errBloque.kpis}`} />}
           <section className="idb-kpis-grid" aria-label="Indicadores principales">
             <div className="idb-kpi-card idb-kpi-card--accent">
               <span className="idb-kpi-label">En bodega</span>
@@ -335,7 +379,7 @@ export default function InventarioDashboard() {
             <div className="idb-kpi-card idb-kpi-card--wide">
               <span className="idb-kpi-label">Última actualización</span>
               <strong className="idb-kpi-date">
-                {fmtFechaHoraFija(datos.kpis.ultima_actualizacion?.fecha)}
+                {datos.kpis.ultima_actualizacion?.fecha_bogota || 'Sin registro'}
               </strong>
               <span className="idb-kpi-hint">
                 {datos.kpis.ultima_actualizacion?.resumen || 'Sin movimientos recientes'}
@@ -368,7 +412,9 @@ export default function InventarioDashboard() {
                 )}
               </div>
 
-              {stockChartData.length === 0 ? (
+              {errBloque.stock ? (
+                <FalloSeccion mensaje={errBloque.stock} />
+              ) : stockChartData.length === 0 ? (
                 <div className="idb-empty">No hay stock en bodega para los filtros actuales.</div>
               ) : (
                 <div
@@ -434,7 +480,15 @@ export default function InventarioDashboard() {
                 </div>
               </div>
 
-              {serieTiempo.length === 0 ? (
+              {(salidasTiempo?.salidas_sin_fecha || 0) > 0 && !errBloque.salidas_tiempo && (
+                <p className="idb-nota">
+                  {fmtNum(salidasTiempo.salidas_sin_fecha)} salida(s) sin FECHA DE SALIDA no aparecen en la gráfica
+                  (ver Alertas).
+                </p>
+              )}
+              {errBloque.salidas_tiempo ? (
+                <FalloSeccion mensaje={errBloque.salidas_tiempo} />
+              ) : serieTiempo.length === 0 ? (
                 <div className="idb-empty">Sin salidas con fecha de despacho registrada.</div>
               ) : (
                 <div className="idb-chart-wrap" style={{ height: 290 }}>
@@ -482,7 +536,9 @@ export default function InventarioDashboard() {
                 </div>
               </div>
 
-              {(datos.kpis.salidas_totales || 0) === 0 ? (
+              {errBloque.estado || errBloque.kpis ? (
+                <FalloSeccion mensaje={errBloque.estado || errBloque.kpis} />
+              ) : (datos.kpis.salidas_totales || 0) === 0 ? (
                 <div className="idb-empty">No hay salidas para calcular distribución.</div>
               ) : (
                 <>
@@ -534,7 +590,9 @@ export default function InventarioDashboard() {
                 </span>
               </div>
 
-              {(datos.equipos_tecnicos || []).length === 0 ? (
+              {errBloque.tecnicos ? (
+                <FalloSeccion mensaje={errBloque.tecnicos} />
+              ) : (datos.equipos_tecnicos || []).length === 0 ? (
                 <div className="idb-empty">No hay técnicos con equipos pendientes.</div>
               ) : (
                 <div className="idb-table-scroll">
@@ -619,7 +677,9 @@ export default function InventarioDashboard() {
                 </div>
               </div>
 
-              {oficinasChartData.length === 0 ? (
+              {errBloque.oficinas ? (
+                <FalloSeccion mensaje={errBloque.oficinas} />
+              ) : oficinasChartData.length === 0 ? (
                 <div className="idb-empty">Sin salidas por oficina registradas.</div>
               ) : (
                 <div className="idb-chart-wrap" style={{ height: Math.max(240, oficinasChartData.length * 32 + 40) }}>
@@ -672,7 +732,9 @@ export default function InventarioDashboard() {
                 </span>
               </div>
 
-              {(datos.entradas_por_orden || []).length === 0 ? (
+              {errBloque.entradas ? (
+                <FalloSeccion mensaje={errBloque.entradas} />
+              ) : (datos.entradas_por_orden || []).length === 0 ? (
                 <div className="idb-empty">No hay entradas registradas con orden o factura.</div>
               ) : (
                 <div className="idb-table-scroll">
@@ -704,6 +766,16 @@ export default function InventarioDashboard() {
               )}
             </section>
 
+            {errBloque.prestamos && (
+              <section className="idb-card">
+                <div className="idb-card-head">
+                  <div>
+                    <h2>Préstamos activos</h2>
+                  </div>
+                </div>
+                <FalloSeccion mensaje={errBloque.prestamos} />
+              </section>
+            )}
             {datos.prestamos?.mostrar && (
               <section className="idb-card">
                 <div className="idb-card-head">
@@ -800,9 +872,18 @@ export default function InventarioDashboard() {
               >
                 Fechas inválidas ({fmtNum(datos.alertas?.resumen?.fechas_invalidas)})
               </button>
+              <button
+                type="button"
+                className={`idb-alerta-chip ${filtroAlertaTipo === 'salidas_sin_fecha' ? 'active' : ''}`}
+                onClick={() => setFiltroAlertaTipo('salidas_sin_fecha')}
+              >
+                Salidas sin fecha ({fmtNum(datos.alertas?.resumen?.salidas_sin_fecha)})
+              </button>
             </div>
 
-            {alertasFiltradas.length === 0 ? (
+            {errBloque.alertas ? (
+              <FalloSeccion mensaje={errBloque.alertas} />
+            ) : alertasFiltradas.length === 0 ? (
               <div className="idb-empty idb-empty--ok">
                 ✓ No se detectaron alertas para el filtro seleccionado.
               </div>
@@ -849,6 +930,15 @@ export default function InventarioDashboard() {
           </section>
         </div>
       ) : null}
+
+      {/* ═══ 10. Errores del inventario (E01–E15), independiente del resto ═══ */}
+      <SeccionErroresInventario
+        planillaId={planillaId}
+        planillaNombre={planillaHeader?.nombre}
+        colorPlanilla={colorPlanilla}
+        filtros={filtros}
+        recargaToken={recargaErrores}
+      />
     </div>
   );
 }

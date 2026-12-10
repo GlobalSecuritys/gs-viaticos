@@ -6,8 +6,6 @@ import {
   obtenerExcelResumen,
   obtenerExcelTecnicos,
   descargarExcelPlanilla,
-  listarCargasExcel,
-  revertirUltimaCargaExcel,
 } from '../../../services/inventario';
 import { formatApiError } from '../../../utils/formatError';
 import VistaTabla from './VistaTabla';
@@ -33,14 +31,11 @@ export default function MantenimientoView({ planilla, onVolver }) {
   // Barra inferior plegable "Vista Excel" (cerrada por defecto)
   const [excelAbierto, setExcelAbierto] = useState(false);
 
-  // Acciones Excel (Descargar / Subir / Revertir) y Dashboard
+  // Acciones Excel (Descargar / Subir) y Dashboard
   const [menuExcelAbierto, setMenuExcelAbierto] = useState(false);
   const menuExcelRef = useRef(null);
   const [modalSubirExcel, setModalSubirExcel] = useState(false);
-  const [modalRevertir, setModalRevertir] = useState(false);
-  const [revirtiendo, setRevirtiendo] = useState(false);
   const [descargandoExcel, setDescargandoExcel] = useState(false);
-  const [cargasInfo, setCargasInfo] = useState({ tiene_revertible: false, cargas: [] });
   const [toastMsg, setToastMsg] = useState('');
 
   const mostrarToast = (msg) => {
@@ -82,20 +77,10 @@ export default function MantenimientoView({ planilla, onVolver }) {
     }
   }, [planillaId]);
 
-  const cargarHistorialCargas = useCallback(async () => {
-    try {
-      const resp = await listarCargasExcel(planillaId);
-      setCargasInfo(resp);
-    } catch {
-      setCargasInfo({ tiene_revertible: false, cargas: [] });
-    }
-  }, [planillaId]);
-
   useEffect(() => {
     cargarResumen();
     cargarTecnicos();
-    cargarHistorialCargas();
-  }, [cargarResumen, cargarTecnicos, cargarHistorialCargas]);
+  }, [cargarResumen, cargarTecnicos]);
 
   const handleDescargarExcel = async () => {
     if (descargandoExcel) return;
@@ -116,24 +101,6 @@ export default function MantenimientoView({ planilla, onVolver }) {
     mostrarToast(resp?.mensaje || 'Excel actualizado correctamente.');
     cargarResumen();
     cargarTecnicos();
-    cargarHistorialCargas();
-  };
-
-  const handleConfirmarRevertir = async () => {
-    if (revirtiendo) return;
-    setRevirtiendo(true);
-    try {
-      const resp = await revertirUltimaCargaExcel(planillaId);
-      setModalRevertir(false);
-      mostrarToast(resp?.mensaje || 'Última carga revertida.');
-      cargarResumen();
-      cargarTecnicos();
-      cargarHistorialCargas();
-    } catch (err) {
-      setError(formatApiError(err, 'No se pudo revertir la última carga.'));
-    } finally {
-      setRevirtiendo(false);
-    }
   };
 
   // Manejo de volver a la cuadrícula principal
@@ -194,21 +161,6 @@ export default function MantenimientoView({ planilla, onVolver }) {
                 >
                   ⬇ {descargandoExcel ? 'Descargando...' : 'Descargar Excel actualizado'}
                 </button>
-                {puedeEditar && cargasInfo.tiene_revertible && (
-                  <>
-                    <div className="sgc-inv-dropdown-sep" />
-                    <button
-                      type="button"
-                      className="sgc-inv-dropdown-item sgc-inv-dropdown-item--danger"
-                      onClick={() => {
-                        setMenuExcelAbierto(false);
-                        setModalRevertir(true);
-                      }}
-                    >
-                      ↺ Revertir última carga
-                    </button>
-                  </>
-                )}
               </div>
             )}
           </div>
@@ -231,7 +183,6 @@ export default function MantenimientoView({ planilla, onVolver }) {
             onClick={() => {
               cargarResumen();
               cargarTecnicos();
-              cargarHistorialCargas();
             }}
             disabled={cargando}
             title="Actualizar resumen de la planilla"
@@ -501,43 +452,6 @@ export default function MantenimientoView({ planilla, onVolver }) {
         />
       )}
 
-      {modalRevertir && (() => {
-        const ultimaAplicada = cargasInfo.cargas?.find((c) => c.estado === 'aplicada');
-        return (
-          <div className="sgc-inv-modal-backdrop" onClick={() => !revirtiendo && setModalRevertir(false)}>
-            <div className="sgc-inv-modal-confirm" onClick={(e) => e.stopPropagation()}>
-              <h3>↺ Revertir última carga de Excel</h3>
-              <p>
-                Esta acción restaurará el archivo Excel de Mantenimiento al estado inmediatamente anterior a la última carga aplicada.
-              </p>
-              {ultimaAplicada && (
-                <div className="sgc-inv-modal-confirm-info">
-                  <div><strong>Archivo cargado:</strong> {ultimaAplicada.nombre_archivo}</div>
-                  <div><strong>Fecha:</strong> {new Date(ultimaAplicada.fecha).toLocaleString('es-CO')}</div>
-                </div>
-              )}
-              <div className="sgc-inv-modal-confirm-actions">
-                <button
-                  type="button"
-                  className="sgc-inv-btn sgc-inv-btn--ghost"
-                  onClick={() => setModalRevertir(false)}
-                  disabled={revirtiendo}
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="button"
-                  className="sgc-inv-btn sgc-inv-btn--danger"
-                  onClick={handleConfirmarRevertir}
-                  disabled={revirtiendo}
-                >
-                  {revirtiendo ? 'Revirtiendo...' : 'Sí, revertir carga'}
-                </button>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
 
       {toastMsg && (
         <div className="sgc-inv-toast">

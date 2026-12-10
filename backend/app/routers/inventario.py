@@ -13,8 +13,8 @@ import re
 from datetime import date, datetime
 from typing import Annotated, List, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import case, distinct, func, or_, select, text
 from sqlalchemy.orm import Session, selectinload
@@ -61,7 +61,6 @@ from app.services.inventario_excel import (
     PLANILLA_COMWARE_ID,
     buscar_en_app_desde_bd,
     buscar_en_excel,
-    calcular_resumen_comware,
     obtener_datos_app_desde_bd,
     obtener_datos_inventario_excel,
     obtener_detalle_tecnico_mantenimiento,
@@ -78,12 +77,19 @@ from app.services.inventario_excel_sync import (
     regenerar_excel_planilla,
 )
 from app.services.inventario_excel_carga import (
-    aplicar_excel_planilla,
+    ejecutar_aplicacion_excel,
+    iniciar_aplicacion_excel,
     listar_cargas_planilla,
+    obtener_estado_aplicacion,
     previsualizar_excel_planilla,
-    revertir_ultima_carga,
 )
-from app.services.inventario_dashboard import obtener_dashboard_planilla
+from app.services.inventario_dashboard import obtener_dashboard_planilla, obtener_info_planilla
+from app.services.inventario_errores_planilla import (
+    normalizar_filtros,
+    obtener_errores_planilla,
+    obtener_filas_error,
+)
+from app.services.inventario_informes import generar_informe_pdf, nombre_archivo_pdf
 from app.services.inventario_locks import invalidar_caches_planilla
 from app.services.inventario_lectura_inteligente import (
     obtener_lectura_inteligente_mantenimiento,
@@ -400,20 +406,22 @@ def listar_planillas(
 
 
 @router.get("/planillas/{planilla_id}/resumen-comware")
-def resumen_comware(planilla_id: int, current_user: LectorIN):
-    """Retorna el resumen del Excel de Comware: stock, salidas, instaladas, pendientes y anomalías."""
+def resumen_comware(planilla_id: int, db: DB, current_user: LectorIN):
+    """Resumen de Comware (stock, salidas, instaladas, pendientes, alertas) calculado desde la BD."""
     if planilla_id != PLANILLA_COMWARE_ID:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Este endpoint es exclusivo para la planilla Comware (id={PLANILLA_COMWARE_ID}).",
         )
-    result = calcular_resumen_comware(planilla_id=planilla_id)
-    if not result.get("encontrado"):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="No se encontró el archivo Excel de Comware en el servidor.",
-        )
-    return result
+    datos = obtener_dashboard_planilla(db, planilla_id)
+    return {
+        "encontrado": True,
+        "fuente": "bd",
+        "kpis": datos.get("kpis"),
+        "alertas": datos.get("alertas"),
+        "ultima_actualizacion": datos.get("ultima_actualizacion"),
+        "errores": datos.get("errores"),
+    }
 
 
 @router.get("/planillas/{planilla_id}/resumen-menu")
@@ -1407,7 +1415,7 @@ def regenerar_excel_endpoint(planilla_id: int, current_user: AdminIN):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# CARGA / REEMPLAZO MASIVO Y REVERSIÓN DE EXCEL POR PLANILLA
+# CARGA / REEMPLAZO MASIVO DE EXCEL POR PLANILLA
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class AplicarExcelRequest(BaseModel):
@@ -1432,49 +1440,39 @@ async def previsualizar_excel_endpoint(
     )
 
 
-@router.post("/planillas/{planilla_id}/excel/aplicar")
+@router.post("/planillas/{planilla_id}/excel/aplicar", status_code=202)
 def aplicar_excel_endpoint(
     planilla_id: int,
     body: AplicarExcelRequest,
+    background_tasks: BackgroundTasks,
     db: DB,
     current_user: AdminIN,
 ):
-    """Reemplaza el inventario de la planilla usando el token de vista previa con respaldo previo."""
-    res = aplicar_excel_planilla(
-        db=db,
-        planilla_id=planilla_id,
-        token=body.token,
-        usuario_id=current_user.id,
-        usuario_nombre=current_user.nombre,
-    )
-    registrar_auditoria(
-        db,
-        actor=current_user,
-        usuario_objetivo=None,
-        accion="INVENTARIO_CARGAR_EXCEL",
-        detalle=res["mensaje"] + f" (Planilla id={planilla_id}, archivo={res['nombre_archivo']})",
-        resultado="exitoso",
+    """Inicia el reemplazo completo del inventario con el token de vista previa.
+
+    Responde de inmediato (202, estado 'aplicando'); el reemplazo corre en segundo
+    plano y su avance se consulta en GET .../excel/aplicar/{token}/estado.
+    """
+    res = iniciar_aplicacion_excel(db=db, planilla_id=planilla_id, token=body.token)
+    background_tasks.add_task(
+        ejecutar_aplicacion_excel,
+        planilla_id,
+        body.token,
+        current_user.id,
+        current_user.nombre,
     )
     return res
 
 
-@router.post("/planillas/{planilla_id}/excel/revertir")
-def revertir_excel_endpoint(
+@router.get("/planillas/{planilla_id}/excel/aplicar/{token}/estado")
+def estado_aplicacion_excel_endpoint(
     planilla_id: int,
+    token: str,
     db: DB,
     current_user: AdminIN,
 ):
-    """Revierte la última carga aplicada de la planilla restaurando BD y Excel anterior."""
-    res = revertir_ultima_carga(db=db, planilla_id=planilla_id, usuario_id=current_user.id)
-    registrar_auditoria(
-        db,
-        actor=current_user,
-        usuario_objetivo=None,
-        accion="INVENTARIO_REVERTIR_EXCEL",
-        detalle=res["mensaje"] + f" (Planilla id={planilla_id})",
-        resultado="exitoso",
-    )
-    return res
+    """Estado de una carga en curso: aplicando | aplicada | error (con motivo corto)."""
+    return obtener_estado_aplicacion(db=db, planilla_id=planilla_id, token=token)
 
 
 @router.get("/planillas/{planilla_id}/excel/cargas")
@@ -1490,6 +1488,12 @@ def listar_cargas_excel_endpoint(
 # ═══════════════════════════════════════════════════════════════════════════════
 # DASHBOARD INDEPENDIENTE POR PLANILLA
 # ═══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/planillas/{planilla_id}/info")
+def info_planilla_endpoint(planilla_id: int, db: DB, current_user: LectorIN):
+    """Nombre y color de la planilla (encabezado del dashboard), sin cálculos."""
+    return obtener_info_planilla(db, planilla_id)
+
 
 @router.get("/planillas/{planilla_id}/dashboard")
 def dashboard_planilla_endpoint(
@@ -1514,3 +1518,72 @@ def dashboard_planilla_endpoint(
         oficina=oficina,
         forzar=forzar,
     )
+
+
+@router.get("/planillas/{planilla_id}/errores")
+def errores_planilla_endpoint(
+    planilla_id: int,
+    db: DB,
+    current_user: LectorIN,
+    desde: Optional[date] = Query(None),
+    hasta: Optional[date] = Query(None),
+    producto: Optional[str] = Query(None),
+    tecnico: Optional[str] = Query(None),
+    oficina: Optional[str] = Query(None),
+    forzar: bool = Query(False),
+):
+    """Errores del inventario E01–E13: totales por gravedad y tabla código | error | filas."""
+    filtros = normalizar_filtros(desde, hasta, producto, tecnico, oficina)
+    return obtener_errores_planilla(db, planilla_id, filtros, forzar=forzar)
+
+
+@router.get("/planillas/{planilla_id}/errores/{codigo}")
+def filas_error_endpoint(
+    planilla_id: int,
+    codigo: str,
+    db: DB,
+    current_user: LectorIN,
+    desde: Optional[date] = Query(None),
+    hasta: Optional[date] = Query(None),
+    producto: Optional[str] = Query(None),
+    tecnico: Optional[str] = Query(None),
+    oficina: Optional[str] = Query(None),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(200, ge=1, le=2000),
+):
+    """Filas de un error: fila Excel, serial, descripción, campo y problema."""
+    filtros = normalizar_filtros(desde, hasta, producto, tecnico, oficina)
+    return obtener_filas_error(db, planilla_id, codigo, filtros, offset=offset, limit=limit)
+
+
+@router.get("/planillas/{planilla_id}/informe.pdf")
+def informe_pdf_endpoint(
+    planilla_id: int,
+    db: DB,
+    current_user: LectorIN,
+    desde: Optional[date] = Query(None),
+    hasta: Optional[date] = Query(None),
+    producto: Optional[str] = Query(None),
+    tecnico: Optional[str] = Query(None),
+    oficina: Optional[str] = Query(None),
+):
+    """Informe único en PDF (dashboard + errores). Respeta los filtros activos; se genera al descargar."""
+    pl = db.get(InventarioPlanilla, planilla_id)
+    if not pl or not pl.activa:
+        raise HTTPException(status_code=404, detail="Planilla no encontrada o inactiva.")
+    usuario = current_user.nombre or current_user.correo  # quien tiene la sesión iniciada
+    filtros = {"desde": desde, "hasta": hasta, "producto": producto, "tecnico": tecnico, "oficina": oficina}
+    contenido, metricas = generar_informe_pdf(db, planilla_id, usuario, filtros)
+    nombre = nombre_archivo_pdf(pl)
+    return Response(
+        content=contenido,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{nombre}"',
+            "Access-Control-Expose-Headers": "Content-Disposition, X-Informe-Paginas, X-Informe-Segundos",
+            "X-Informe-Paginas": str(metricas["paginas"]),
+            "X-Informe-Segundos": str(metricas["segundos"]),
+        },
+    )
+
+

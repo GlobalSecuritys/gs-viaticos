@@ -1,10 +1,13 @@
 """
 Servicio genérico por planilla para:
   1. Validación estricta y previsualización de archivos Excel (.xlsx, máx 20 MB).
-  2. Persistencia de tokens de previsualización en PostgreSQL (TTL 15 min).
-  3. Aplicación atómica con pg_advisory_xact_lock, respaldo automático (últimos 10)
-     y reemplazo total del inventario de la planilla.
-  4. Reversión de la última carga aplicada.
+  2. Persistencia de tokens de previsualización en PostgreSQL (TTL 15 min) con las
+     filas ya parseadas.
+  3. Aplicación en segundo plano, en UNA transacción con pg_advisory_xact_lock:
+     DELETE de los registros de la planilla + INSERT ... SELECT masivo desde el JSONB
+     de filas ya parseadas (sin releer el Excel ni mover las filas por la red).
+     Sin respaldo ni copia del Excel subido (el administrador guarda su archivo);
+     solo queda un registro liviano en inventario_cargas_excel.
 
 Reglas clave:
   - Cero locks en memoria (usa pg_advisory_xact_lock).
@@ -15,10 +18,13 @@ Reglas clave:
 
 from __future__ import annotations
 
+import io
+import logging
 import os
 import re
 import shutil
 import stat
+import time
 import unicodedata
 import uuid
 import zipfile
@@ -28,7 +34,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import openpyxl
 from fastapi import HTTPException, status
-from sqlalchemy import delete, select, text
+from sqlalchemy import select, text
+
+from app.services.hora_bogota import ahora_utc
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.models.inventario import InventarioPlanilla
@@ -44,22 +53,76 @@ from app.services.inventario_excel import (
     resolver_ruta_excel,
 )
 from app.services.inventario_excel_sync import (
-    DIR_HISTORIAL_COMWARE,
-    EXCEL_VIVO_COMWARE,
     HOJAS_SINGLE_COMWARE,
-    guardar_meta_excel_vivo,
     invalidar_meta_excel_vivo,
-    obtener_dir_vivo_planilla,
-    obtener_ruta_excel_vivo_objetivo,
 )
 from app.services.inventario_locks import advisory_lock_planilla, invalidar_caches_planilla
 
 MAX_EXCEL_BYTES = 20 * 1024 * 1024  # 20 MB
 PREVIEW_TTL_MINUTOS = 15
-MAX_RESPALDOS_POR_PLANILLA = 10
+
+logger = logging.getLogger("inventario.carga_excel")
+if not logger.handlers:
+    # La app no configura logging: sin esto los INFO no llegan a los logs de Render.
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logger.addHandler(_h)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
 
 BASE_DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "data"))
 DIR_CARGAS_EXCEL = os.path.join(BASE_DATA_DIR, "cargas_excel")
+
+# Configuración Excel de Comware. Se guarda en inventario_planillas.config_excel
+# (sembrada al arrancar si está vacía): para aceptar un color o cambiar columnas
+# basta con editar ese JSON en la BD, sin tocar código.
+#   colores: rellenos aceptados por categoría. 'theme:N' = color de tema N del
+#   libro; el resto son RGB hex de 6 dígitos. Un relleno que no esté aquí se
+#   reporta como "color no reconocido", se carga como bodega y suma en E12.
+_COMWARE_COLORES_ANTERIOR: Dict[str, List[str]] = {
+    "salida": ["theme:7", "theme:9", "ADEBB8", "D9EAD3", "C6EFCE", "E2EFDA", "A9D08E",
+               "92D050", "B6D7A8", "93C47D", "6AA84F"],
+    "prestamo": ["9999FF"],
+    "bodega": ["FFFFFF"],
+    "cyan": ["E0F7FA"],
+}
+
+CONFIG_EXCEL_COMWARE: Dict[str, Any] = {
+    # Formato principal: tabla "Inventario" en la hoja INVENTARIO. El estado se
+    # lee de la columna ESTADO (no del color) y la fila de referencia para
+    # errores y saltos es FILA EXCEL ORIGINAL.
+    "formato_principal": {
+        "nombre": "Tabla INVENTARIO con columna ESTADO",
+        "hojas": ["INVENTARIO"],
+        "columnas": [
+            "FILA EXCEL ORIGINAL", "FECHA", "DOCUMENTO", "CODIGO DE BARRAS", "DESCRIPCIÓN", "CANTIDAD",
+            "ID. EQUIPO", "SERIALES GSB", "CONCATENADO", "OFICINA", "TECNICO", "FECHA DE SALIDA",
+            "OBSERVACION", "NUMERO DE ORDEN DESPACHO", "OFICINA INSTALADA", "FECHA DE INSTALACION",
+            "ESTADO", "COLOR ORIGINAL",
+        ],
+        "estados": {
+            "Bodega": "stock",
+            "Salida - pendiente": "pendiente",
+            "Salida - instalada": "instalado",
+            "Préstamo": "prestamo",
+        },
+        # COLOR ORIGINAL -> etiqueta de color guardada. "sin_color" = marca E12.
+        "colores_original": {
+            "Blanco": None, "Verde": "#ADEBB8", "Cyan": "#E0F7FA", "Lila": "#9999FF", "Sin color": "sin_color",
+        },
+    },
+    # Formato anterior (alternativo): hoja BASE DE DATOS..., estado por color de fila.
+    #   colores: 'theme:N' = color de tema N; el resto RGB hex de 6 dígitos.
+    "formato_alternativo": {
+        "nombre": "Hoja BASE DE DATOS PARA INVENTARIO F con colores",
+        "hojas": ["BASE DE DATOS PARA INVENTARIO F", "BASE DE DATOS PARA INVENTARIO FINAL"],
+        "columnas": [
+            "FECHA", "DOCUMENTO", "CODIGO DE BARRAS", "DESCRIPCIÓN", "CANTIDAD", "ID. EQUIPO",
+            "SERIALES GSB", "CONCATENADO", "OFICINA", "TECNICO", "FECHA DE SALIDA",
+        ],
+        "colores": _COMWARE_COLORES_ANTERIOR,
+    },
+}
 
 # Excepciones permitidas sin serial GSB
 EXCEPCIONES_SIN_SERIAL = (
@@ -69,14 +132,6 @@ EXCEPCIONES_SIN_SERIAL = (
     "CONTACTO MAGNETICO",
     "CONTACTO MAGNÉTICO",
 )
-
-# Colores sólidos conocidos como verde (Salidas en Comware)
-_GREENS_RGB = {
-    "ADEBB8", "D9EAD3", "C6EFCE", "E2EFDA", "A9D08E", "92D050",
-    "B6D7A8", "93C47D", "6AA84F", "CFE2F3",  # nota: CFE2F3 no es verde, no incluir abajo
-}
-_GREENS_RGB.discard("CFE2F3")
-
 
 def _sin_tildes(txt: str) -> str:
     nfkd = unicodedata.normalize("NFKD", txt or "")
@@ -150,44 +205,69 @@ def _parsear_fecha(val: Any) -> Tuple[Optional[date], Optional[str], bool]:
     return None, s, True
 
 
-def _detectar_color_comware(row_cells: Tuple[Any, ...]) -> Tuple[Optional[str], Optional[str]]:
-    """Analiza celdas A..K buscando lila (#9999FF), verde (tema/sólido) o cyan (#E0F7FA).
+def _celda_a_texto(val: Any) -> Tuple[str, bool]:
+    """Texto tal cual de una celda de ID/serial. Retorna (texto, era_numerica).
 
-    Retorna (categoria, hex_normalizado):
-      categoria: 'prestamo' | 'salida' | 'cyan' | None
+    Si Excel guardó la celda como número no se reconstruyen dígitos: un entero se
+    escribe con sus dígitos exactos y un decimal con las 15 cifras significativas
+    que Excel conserva (p. ej. '1.23456789012346E+19'), nunca rellenando con ceros.
     """
-    encontrado_cyan = False
-    for c in row_cells[:11]:
-        fill = getattr(c, "fill", None)
-        if not fill or fill.fill_type != "solid":
-            continue
-        sc = fill.start_color
-        if sc.type == "rgb":
-            raw = (sc.rgb or "").upper()
-            hex6 = raw[-6:] if len(raw) >= 6 else ""
-            if not hex6 or hex6 in ("000000", "FFFFFF"):
-                continue
-            if hex6 == "9999FF":
-                return "prestamo", "#9999FF"
-            if hex6 == "E0F7FA":
-                encontrado_cyan = True
-                continue
-            if hex6 in _GREENS_RGB:
-                return "salida", f"#{hex6}"
-            try:
-                r, g, b = int(hex6[0:2], 16), int(hex6[2:4], 16), int(hex6[4:6], 16)
-                if g >= 150 and g > r + 15 and g > b + 10:
-                    return "salida", f"#{hex6}"
-            except ValueError:
-                pass
-        elif sc.type == "theme":
-            # Theme 7 en este libro corresponde al verde accent de salidas (#ADEBB8 con tint ~0.6)
-            if sc.theme in (7, 9):
-                return "salida", "#ADEBB8"
+    if val is None:
+        return "", False
+    if isinstance(val, bool):
+        return str(val), True
+    if isinstance(val, int):
+        return str(val), True
+    if isinstance(val, float):
+        if val.is_integer() and abs(val) < 1e15:
+            return str(int(val)), True
+        return f"{val:.15G}", True
+    if isinstance(val, (datetime, date)):
+        return val.isoformat()[:10], False
+    s = str(val).strip()
+    if s.upper() in ("N/A", "NA", "-"):
+        return "", False
+    return s, False
 
-    if encontrado_cyan:
-        return "cyan", "#E0F7FA"
-    return None, None
+
+def _token_relleno(cell: Any) -> Optional[str]:
+    """'theme:N' o el RGB hex de 6 dígitos del relleno sólido de una celda (None si no tiene)."""
+    fill = getattr(cell, "fill", None)
+    if not fill or fill.fill_type != "solid":
+        return None
+    sc = fill.start_color
+    if sc.type == "theme":
+        return f"theme:{sc.theme}"
+    if sc.type == "rgb":
+        hex6 = (sc.rgb or "").upper()[-6:]
+        return hex6 or None
+    if sc.type == "indexed":
+        return f"indexed:{sc.indexed}"
+    return None
+
+
+def _clasificar_color(row_cells: Tuple[Any, ...], colores: Dict[str, List[str]]) -> Tuple[str, Optional[str], Optional[str]]:
+    """Clasifica la fila por los rellenos de A..K según la configuración de la planilla.
+
+    Retorna (categoria, etiqueta_color, color_no_reconocido):
+      categoria: 'prestamo' | 'salida' | 'cyan' | 'bodega' | 'no_reconocido'
+    """
+    acept = {cat: {str(c).upper() for c in lst} for cat, lst in colores.items()}
+    tokens = [t for t in (_token_relleno(c) for c in row_cells[:11]) if t]
+    tok_up = [t.upper() for t in tokens]
+    for cat in ("prestamo", "salida"):
+        hit = next((t for t in tok_up if t in acept.get(cat, set())), None)
+        if hit:
+            return cat, (f"#{hit}" if not hit.startswith(("THEME", "INDEXED")) else None), None
+    desconocidos = [t for t in tok_up if not any(t in v for v in acept.values())]
+    if desconocidos:
+        return "no_reconocido", None, desconocidos[0]
+    if any(t in acept.get("cyan", set()) for t in tok_up):
+        hit = next(t for t in tok_up if t in acept.get("cyan", set()))
+        return "cyan", f"#{hit}", None
+    if tok_up:
+        return "bodega", None, None
+    return "no_reconocido", None, "sin relleno"
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -199,10 +279,18 @@ def obtener_config_planilla(planilla: InventarioPlanilla) -> Dict[str, Any]:
     nombre_u = _sin_tildes(planilla.nombre).upper()
 
     if planilla.id == PLANILLA_COMWARE_ID or "COMWARE" in nombre_u:
+        cfg_bd = getattr(planilla, "config_excel", None) or {}
+        principal = cfg_bd.get("formato_principal") or CONFIG_EXCEL_COMWARE["formato_principal"]
+        # Config antigua (plana) = formato alternativo
+        alt = cfg_bd.get("formato_alternativo") or (cfg_bd if cfg_bd.get("hojas") else None) \
+            or CONFIG_EXCEL_COMWARE["formato_alternativo"]
         return {
             "clave": "comware",
             "tipo": "app_single_sheet",
-            "hojas_validas": list(HOJAS_SINGLE_COMWARE),
+            "formato_principal": principal,
+            "hojas_validas": [_norm_sheet(h) for h in alt["hojas"]],
+            "columnas_orden": list(alt["columnas"]),
+            "colores": {**_COMWARE_COLORES_ANTERIOR, **(alt.get("colores") or {})},
             "descripcion_hoja_requerida": "BASE DE DATOS PARA INVENTARIO FINAL (o BASE DE DATOS PARA INVENTARIO F)",
             "fila_encabezado": 1,
             "columnas_obligatorias": [
@@ -300,10 +388,9 @@ def _parsear_comware_single_sheet(wb: openpyxl.Workbook, cfg: Dict[str, Any]) ->
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
-                f"Estructura inválida: falta la hoja obligatoria "
-                f"'{cfg['descripcion_hoja_requerida']}'. "
-                f"Hojas encontradas en el archivo: {hojas_disp}. "
-                f"El formato antiguo de múltiples hojas ya no está permitido para esta planilla."
+                f"El archivo no tiene la hoja '{cfg['descripcion_hoja_requerida']}'. "
+                f"Hojas encontradas: {hojas_disp}. Si se renombró, devuélvele su nombre original. "
+                f"No se modificó el inventario."
             ),
         )
 
@@ -335,6 +422,31 @@ def _parsear_comware_single_sheet(wb: openpyxl.Workbook, cfg: Dict[str, Any]) ->
         )
 
     h_norm = [_norm_header(v) for v in header_raw]
+
+    # Estructura exacta: mismas columnas, mismo orden (A, B, C...). Si algo cambió
+    # se rechaza la carga sin escribir nada, explicando qué está distinto.
+    esperadas = cfg.get("columnas_orden") or []
+    if esperadas:
+        def _cmp(x: str) -> str:
+            return re.sub(r"[^A-Z0-9]", "", _sin_tildes(_norm_header(x)).upper())
+
+        distintas = []
+        for pos, esperado in enumerate(esperadas):
+            llego = h_norm[pos] if pos < len(h_norm) else ""
+            if _cmp(llego) != _cmp(esperado):
+                letra = openpyxl.utils.get_column_letter(pos + 1)
+                distintas.append(f"columna {letra}: se esperaba '{esperado}' y llegó '{llego or 'vacía'}'")
+        if distintas:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"La estructura de la hoja '{hoja_match}' no coincide con la de la planilla "
+                    f"({len(distintas)} diferencia(s)): " + "; ".join(distintas[:8])
+                    + ("; ..." if len(distintas) > 8 else "")
+                    + ". No se modificó el inventario."
+                ),
+            )
+
     faltantes: List[str] = []
     idx_map: Dict[str, Optional[int]] = {}
     for nombre_col, aliases in cfg["columnas_obligatorias"]:
@@ -407,6 +519,7 @@ def _parsear_comware_single_sheet(wb: openpyxl.Workbook, cfg: Dict[str, Any]) ->
     adv_fechas_inv: List[Dict[str, Any]] = []
     adv_sin_desc: List[Dict[str, Any]] = []
     adv_salidas_sin_despacho: List[Dict[str, Any]] = []
+    adv_colores: List[Dict[str, Any]] = []
     serial_counter: Counter = Counter()
     serial_filas: Dict[str, List[int]] = defaultdict(list)
 
@@ -439,8 +552,13 @@ def _parsear_comware_single_sheet(wb: openpyxl.Workbook, cfg: Dict[str, Any]) ->
         except (ValueError, TypeError):
             cant = 1
 
-        serial_raw = _limpiar_upper(cell_val(cells, idx_serial))
-        id_eq_raw = _limpiar_str(cell_val(cells, idx_id_eq))
+        # ID. EQUIPO y SERIALES GSB se leen como TEXTO, tal cual vienen
+        marcas: List[str] = []
+        serial_raw, _ = _celda_a_texto(cell_val(cells, idx_serial))
+        serial_raw = serial_raw.upper()
+        id_eq_raw, id_eq_numerico = _celda_a_texto(cell_val(cells, idx_id_eq))
+        if id_eq_numerico:
+            marcas.append("id_numerico")
         doc_raw = _limpiar_str(cell_val(cells, idx_doc))
         cod_raw = _limpiar_str(cell_val(cells, idx_cod))
         ofic_raw = _limpiar_upper(cell_val(cells, idx_ofic))
@@ -455,7 +573,13 @@ def _parsear_comware_single_sheet(wb: openpyxl.Workbook, cfg: Dict[str, Any]) ->
         elif not _es_excepcion_serial(desc_raw):
             adv_sin_serial.append({"fila": row_num, "descripcion": desc_raw, "oficina": ofic_raw})
 
-        color_cat, color_hex = _detectar_color_comware(cells)
+        color_cat, color_hex, color_desconocido = _clasificar_color(cells, cfg.get("colores") or _COMWARE_COLORES_ANTERIOR)
+        if color_cat == "no_reconocido":
+            # No se manda a bodega en silencio: se carga como bodega, con marca y advertencia
+            marcas.append("sin_color")
+            adv_colores.append({
+                "fila": row_num, "descripcion": desc_raw, "campo": "COLOR", "valor": color_desconocido,
+            })
 
         # Clasificación de estado según regla aprobada:
         # 1. Lila #9999FF o OFICINA que empiece por PRESTAMO -> prestamo
@@ -502,6 +626,8 @@ def _parsear_comware_single_sheet(wb: openpyxl.Workbook, cfg: Dict[str, Any]) ->
             "numero_orden_despacho": ord_desp_raw[:100] if ord_desp_raw else None,
             "oficina_instalada": ofic_inst_raw[:120] if ofic_inst_raw else None,
             "fecha_instalacion": f_inst_dt.isoformat() if f_inst_dt else None,
+            "marcas": marcas or None,
+            "color_no_reconocido": color_desconocido if color_cat == "no_reconocido" else None,
         })
 
     adv_duplicados = [
@@ -534,8 +660,238 @@ def _parsear_comware_single_sheet(wb: openpyxl.Workbook, cfg: Dict[str, Any]) ->
         "fechas_invalidas": adv_fechas_inv,
         "sin_descripcion": adv_sin_desc,
         "salidas_sin_despacho": adv_salidas_sin_despacho,
+        "colores_no_reconocidos": adv_colores,
     }
     return filas, advertencias, resumen
+
+
+def _parsear_comware_tabla_estado(ws: Any, fmt: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, List[Dict[str, Any]]], Dict[str, Any]]:
+    """Formato principal de Comware: estado desde la columna ESTADO; fila = FILA EXCEL ORIGINAL.
+
+    Las columnas deben venir con el nombre y en el orden de la configuración. Un
+    ESTADO fuera de los permitidos rechaza la carga completa (un reemplazo que
+    omitiera la fila borraría ese equipo del inventario).
+    """
+    hoja = ws.title
+    esperadas = list(fmt["columnas"])
+
+    def _cmp(x: Any) -> str:
+        return re.sub(r"[^A-Z0-9]", "", _sin_tildes(_norm_header(x)).upper())
+
+    filas_it = ws.iter_rows(values_only=True)
+    header = next(filas_it, None) or ()
+    h = [_norm_header(v) for v in header]
+    distintas = []
+    for pos, esperado in enumerate(esperadas):
+        llego = h[pos] if pos < len(h) else ""
+        if _cmp(llego) != _cmp(esperado):
+            distintas.append(
+                f"columna {openpyxl.utils.get_column_letter(pos + 1)}: se esperaba '{esperado}' y llegó '{llego or 'vacía'}'"
+            )
+    if distintas:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"La estructura de la hoja '{hoja}' no coincide con la de la planilla ({len(distintas)} diferencia(s)): "
+                + "; ".join(distintas[:8]) + ("; ..." if len(distintas) > 8 else "")
+                + ". No se modificó el inventario."
+            ),
+        )
+    ix = {_cmp(c): i for i, c in enumerate(esperadas)}
+
+    def v(row: Tuple[Any, ...], col: str) -> Any:
+        i = ix[_cmp(col)]
+        return row[i] if i < len(row) else None
+
+    estados = {_cmp(k): val for k, val in fmt["estados"].items()}
+    colores = {_cmp(k): val for k, val in fmt.get("colores_original", {}).items()}
+
+    filas: List[Dict[str, Any]] = []
+    adv_sin_serial: List[Dict[str, Any]] = []
+    adv_fechas_inv: List[Dict[str, Any]] = []
+    adv_sin_desc: List[Dict[str, Any]] = []
+    adv_salidas_sin_despacho: List[Dict[str, Any]] = []
+    adv_colores: List[Dict[str, Any]] = []
+    estados_malos: List[str] = []
+    serial_counter: Counter = Counter()
+    serial_filas: Dict[str, List[int]] = defaultdict(list)
+
+    for n_hoja, row in enumerate(filas_it, start=2):
+        if not any(x is not None and str(x).strip() != "" for x in row[: len(esperadas)]):
+            continue
+        fila_orig = v(row, "FILA EXCEL ORIGINAL")
+        try:
+            fila_ref = int(fila_orig)
+        except (TypeError, ValueError):
+            fila_ref = n_hoja
+        desc_raw = _limpiar_str(v(row, "DESCRIPCIÓN"))
+        estado_txt = _limpiar_str(v(row, "ESTADO"))
+        estado = estados.get(_cmp(estado_txt))
+        if estado is None:
+            estados_malos.append(f"fila {n_hoja} (original {fila_orig}): '{estado_txt or 'vacío'}'")
+            continue
+
+        fecha_dt, fecha_bad, fecha_inv = _parsear_fecha(v(row, "FECHA"))
+        f_sal_dt, f_sal_bad, f_sal_inv = _parsear_fecha(v(row, "FECHA DE SALIDA"))
+        f_inst_dt, f_inst_bad, f_inst_inv = _parsear_fecha(v(row, "FECHA DE INSTALACION"))
+        for inv, bad, campo in ((fecha_inv, fecha_bad, "FECHA"), (f_sal_inv, f_sal_bad, "FECHA DE SALIDA"),
+                                (f_inst_inv, f_inst_bad, "FECHA DE INSTALACION")):
+            if inv:
+                adv_fechas_inv.append({"fila": fila_ref, "campo": campo, "valor": bad, "descripcion": desc_raw})
+        if not desc_raw:
+            adv_sin_desc.append({"fila": fila_ref, "detalle": "Fila con datos pero sin DESCRIPCIÓN"})
+            continue
+
+        cant_val = v(row, "CANTIDAD")
+        try:
+            cant = int(float(cant_val)) if cant_val is not None and str(cant_val).strip() != "" else 1
+            cant = cant if cant > 0 else 1
+        except (ValueError, TypeError):
+            cant = 1
+
+        marcas: List[str] = []
+        serial_raw = _celda_a_texto(v(row, "SERIALES GSB"))[0].upper()
+        id_eq_raw, id_num = _celda_a_texto(v(row, "ID. EQUIPO"))
+        if id_num:
+            marcas.append("id_numerico")
+        ofic_raw = _limpiar_upper(v(row, "OFICINA"))
+        tec_raw = _limpiar_upper(v(row, "TECNICO"))
+        ofic_inst_raw = _limpiar_upper(v(row, "OFICINA INSTALADA"))
+        obs_raw = _limpiar_str(v(row, "OBSERVACION"))
+        ord_desp_raw = _limpiar_str(v(row, "NUMERO DE ORDEN DESPACHO"))
+        concat_raw = _limpiar_str(v(row, "CONCATENADO"))
+
+        color_txt = _limpiar_str(v(row, "COLOR ORIGINAL"))
+        color_no_rec = None
+        etiqueta_color = None
+        if _cmp(color_txt) in colores:
+            val_color = colores[_cmp(color_txt)]
+            if val_color == "sin_color":
+                marcas.append("sin_color")
+                color_no_rec = color_txt or "sin relleno"
+            else:
+                etiqueta_color = val_color
+        else:
+            marcas.append("sin_color")
+            color_no_rec = color_txt or "vacío"
+        if color_no_rec:
+            adv_colores.append({"fila": fila_ref, "descripcion": desc_raw, "campo": "COLOR ORIGINAL", "valor": color_no_rec})
+        # La etiqueta se guarda igual que en el formato anterior (cyan solo en bodega)
+        if estado == "stock" and etiqueta_color != "#E0F7FA":
+            etiqueta_color = None
+        elif estado in ("pendiente", "instalado"):
+            etiqueta_color = "#ADEBB8"
+        elif estado == "prestamo":
+            etiqueta_color = "#9999FF"
+
+        if serial_raw:
+            serial_counter[serial_raw] += 1
+            serial_filas[serial_raw].append(fila_ref)
+        elif not _es_excepcion_serial(desc_raw):
+            adv_sin_serial.append({"fila": fila_ref, "descripcion": desc_raw, "oficina": ofic_raw})
+        if estado in ("pendiente", "instalado") and not ofic_raw and not tec_raw and not f_sal_dt:
+            adv_salidas_sin_despacho.append({"fila": fila_ref, "descripcion": desc_raw, "serial": serial_raw or "N/A"})
+
+        filas.append({
+            "fila_excel": fila_ref,
+            "hoja": hoja,
+            "estado": estado,
+            "etiqueta_color": etiqueta_color,
+            "fecha": fecha_dt.isoformat() if fecha_dt else None,
+            "numero_orden": _limpiar_str(v(row, "DOCUMENTO")) or None,
+            "codigo_barras": _limpiar_str(v(row, "CODIGO DE BARRAS")) or None,
+            "descripcion": desc_raw[:255],
+            "cantidad": cant,
+            "id_equipo": id_eq_raw or None,
+            "serial": serial_raw or None,
+            "concatenado": (concat_raw or f"GSBCOM-{serial_raw or 'N/A'}-SN{id_eq_raw or 'N/A'}")[:200],
+            "oficina": ofic_raw or None,
+            "tecnico": tec_raw or None,
+            "fecha_despacho": f_sal_dt.isoformat() if f_sal_dt else None,
+            "observacion": obs_raw[:255] if obs_raw else None,
+            "numero_orden_despacho": ord_desp_raw[:100] if ord_desp_raw else None,
+            "oficina_instalada": ofic_inst_raw[:120] if ofic_inst_raw else None,
+            "fecha_instalacion": f_inst_dt.isoformat() if f_inst_dt else None,
+            "marcas": marcas or None,
+            "color_no_reconocido": color_no_rec,
+        })
+
+    if estados_malos:
+        permitidos = ", ".join(fmt["estados"].keys())
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"{len(estados_malos)} fila(s) de la hoja '{hoja}' tienen un ESTADO no permitido "
+                f"(permitidos: {permitidos}): " + "; ".join(estados_malos[:10])
+                + ("; ..." if len(estados_malos) > 10 else "")
+                + ". Corrige esas filas y vuelve a subir el archivo. No se modificó el inventario."
+            ),
+        )
+
+    adv_duplicados = sorted(
+        ({"serial": sr, "cantidad": c, "filas": serial_filas[sr]} for sr, c in serial_counter.items() if c > 1),
+        key=lambda x: (-x["cantidad"], x["serial"]),
+    )
+    cuenta = Counter(f["estado"] for f in filas)
+    resumen = {
+        "hoja_leida": hoja,
+        "formato": fmt.get("nombre", "principal"),
+        "total_equipos": len(filas),
+        "bodega": cuenta["stock"],
+        "bodega_cyan": sum(1 for f in filas if f["estado"] == "stock" and f.get("etiqueta_color") == "#E0F7FA"),
+        "salidas": cuenta["instalado"] + cuenta["pendiente"],
+        "instaladas": cuenta["instalado"],
+        "pendientes": cuenta["pendiente"],
+        "prestamos": cuenta["prestamo"],
+        "columnas_faltantes_opcionales": [],
+    }
+    advertencias = {
+        "sin_serial_gsb": adv_sin_serial,
+        "seriales_duplicados": adv_duplicados,
+        "fechas_invalidas": adv_fechas_inv,
+        "sin_descripcion": adv_sin_desc,
+        "salidas_sin_despacho": adv_salidas_sin_despacho,
+        "colores_no_reconocidos": adv_colores,
+    }
+    return filas, advertencias, resumen
+
+
+def _mismo_id(a: Optional[str], b: Optional[str]) -> bool:
+    """Mismo ID de equipo aunque uno venga en notación científica (4.22E+16) y otro en dígitos."""
+    if (a or "") == (b or ""):
+        return True
+    try:
+        fa, fb = float(a), float(b)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return fa == fb or abs(fa - fb) <= abs(fa) * 1e-14
+
+
+def heredar_marcas_bd(db: Session, planilla_id: int, filas: List[Dict[str, Any]]) -> int:
+    """El formato principal trae los ID como texto: la marca 'id_numerico' (el ID estuvo
+    guardado como número en el Excel original) se conserva desde la BD, por fila de
+    referencia, si el ID es el mismo. Retorna cuántas filas la heredaron."""
+    previas = {
+        int(r[0]): r[1]
+        for r in db.execute(
+            text(
+                "SELECT (datos_extra->>'fila_excel')::int, id_equipo FROM inventario_registros "
+                "WHERE planilla_id = :pid AND anulado_en IS NULL AND datos_extra->'marcas' ? 'id_numerico' "
+                "AND datos_extra ? 'fila_excel'"
+            ),
+            {"pid": planilla_id},
+        ).all()
+    }
+    n = 0
+    for f in filas:
+        marcas = f.get("marcas") or []
+        if "id_numerico" in marcas:
+            continue
+        id_prev = previas.get(f.get("fila_excel"))
+        if id_prev is not None and f.get("id_equipo") and _mismo_id(id_prev, f["id_equipo"]):
+            f["marcas"] = marcas + ["id_numerico"]
+            n += 1
+    return n
 
 
 def _parsear_excel_multi_sheet(wb: openpyxl.Workbook, cfg: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, List[Dict[str, Any]]], Dict[str, Any]]:
@@ -819,7 +1175,7 @@ def _parsear_excel_multi_sheet(wb: openpyxl.Workbook, cfg: Dict[str, Any]) -> Tu
     return filas, advertencias, resumen
 
 
-def parsear_archivo_planilla(ruta_archivo: str, planilla: InventarioPlanilla) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Dict[str, Any]]:
+def parsear_archivo_planilla(ruta_archivo: Any, planilla: InventarioPlanilla) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Dict[str, Any]]:
     cfg = obtener_config_planilla(planilla)
     try:
         wb = openpyxl.load_workbook(ruta_archivo, read_only=True, data_only=True)
@@ -831,6 +1187,22 @@ def parsear_archivo_planilla(ruta_archivo: str, planilla: InventarioPlanilla) ->
 
     try:
         if cfg["tipo"] == "app_single_sheet":
+            principal = cfg.get("formato_principal")
+            hojas_p = {_norm_sheet(h) for h in (principal or {}).get("hojas", [])}
+            hoja_p = next((h for h in wb.sheetnames if _norm_sheet(h) in hojas_p), None)
+            hoja_alt = next((h for h in wb.sheetnames if _norm_sheet(h) in set(cfg["hojas_validas"])), None)
+            if principal and hoja_p:
+                return _parsear_comware_tabla_estado(wb[hoja_p], principal)
+            if principal and not hoja_alt:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"El archivo no tiene la hoja '{principal['hojas'][0]}' (formato principal) ni la hoja "
+                        f"'BASE DE DATOS PARA INVENTARIO F' (formato anterior). Hojas encontradas: "
+                        f"{', '.join(wb.sheetnames[:10]) or '(ninguna)'}. Si se renombró, devuélvele su nombre original. "
+                        f"No se modificó el inventario."
+                    ),
+                )
             return _parsear_comware_single_sheet(wb, cfg)
         return _parsear_excel_multi_sheet(wb, cfg)
     finally:
@@ -1061,8 +1433,86 @@ def _detectar_movimientos_app_post_carga(
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# ENDPOINTS DE SERVICIO: PREVISUALIZAR / APLICAR / REVERTIR / HISTORIAL
+# ESQUEMA (idempotente, se ejecuta al arrancar; espejo de la migración 0029)
 # ═════════════════════════════════════════════════════════════════════════════
+
+SQL_ESQUEMA_CARGAS_EXCEL = [
+    "ALTER TABLE inventario_cargas_excel "
+    "DROP COLUMN IF EXISTS respaldo_registros, "
+    "DROP COLUMN IF EXISTS ruta_respaldo_excel, "
+    "DROP COLUMN IF EXISTS ruta_archivo_original, "
+    "DROP COLUMN IF EXISTS advertencias, "
+    "DROP COLUMN IF EXISTS revertida_por_id, "
+    "DROP COLUMN IF EXISTS revertida_en, "
+    "ADD COLUMN IF NOT EXISTS duracion_ms INTEGER;",
+    "UPDATE inventario_cargas_excel SET resumen_diff = ("
+    "  SELECT COALESCE(jsonb_object_agg(k, v), '{}'::jsonb) FROM jsonb_each(resumen_diff) AS e(k, v) "
+    "  WHERE k IN ('nuevos', 'eliminados', 'cambios_estado', 'cambios_datos', 'sin_cambios')"
+    ") WHERE resumen_diff ? 'detalles';",
+    "UPDATE inventario_cargas_excel SET estado = 'aplicada' WHERE estado <> 'aplicada';",
+    "ALTER TABLE inventario_previsualizaciones_excel "
+    "ALTER COLUMN ruta_archivo_tmp DROP NOT NULL, "
+    "ADD COLUMN IF NOT EXISTS estado_aplicacion VARCHAR(20), "
+    "ADD COLUMN IF NOT EXISTS aplicacion_iniciada_en TIMESTAMP WITHOUT TIME ZONE, "
+    "ADD COLUMN IF NOT EXISTS mensaje_aplicacion TEXT, "
+    "ADD COLUMN IF NOT EXISTS resultado_aplicacion JSONB;",
+]
+
+
+def asegurar_esquema_cargas_excel(engine: Any) -> None:
+    """Deja las tablas de carga Excel sin columnas de respaldo y con estado de aplicación."""
+    import json as _json
+
+    with engine.begin() as conn:
+        # Los ALTER toman bloqueo exclusivo aunque no cambien nada: solo se ejecutan si
+        # el esquema todavía no está al día (evita chocar con una carga en curso).
+        pendiente = conn.execute(text(
+            "SELECT "
+            " EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'inventario_cargas_excel' "
+            "         AND column_name = 'respaldo_registros') "
+            " OR NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'inventario_cargas_excel' "
+            "         AND column_name = 'duracion_ms') "
+            " OR NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'inventario_previsualizaciones_excel' "
+            "         AND column_name = 'resultado_aplicacion') "
+            " OR NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'inventario_planillas' "
+            "         AND column_name = 'config_excel')"
+        )).scalar()
+        if pendiente:
+            for sql in SQL_ESQUEMA_CARGAS_EXCEL:
+                conn.execute(text(sql))
+            conn.execute(text("ALTER TABLE inventario_planillas ADD COLUMN IF NOT EXISTS config_excel JSONB;"))
+        conn.execute(
+            text(
+                "UPDATE inventario_planillas SET config_excel = CAST(:cfg AS jsonb) "
+                "WHERE id = :id AND (config_excel IS NULL OR NOT config_excel ? 'formato_principal')"
+            ),
+            {"cfg": _json.dumps(CONFIG_EXCEL_COMWARE, ensure_ascii=False), "id": PLANILLA_COMWARE_ID},
+        )
+    # Restos de la versión anterior (copias de Excel subidos y respaldos en disco)
+    if os.path.isdir(DIR_CARGAS_EXCEL):
+        for nombre in os.listdir(DIR_CARGAS_EXCEL):
+            dir_pl = os.path.join(DIR_CARGAS_EXCEL, nombre)
+            for sub in ("subidos", "respaldos"):
+                ruta = os.path.join(dir_pl, sub)
+                if os.path.isdir(ruta):
+                    shutil.rmtree(ruta, onerror=_forzar_borrado)
+
+
+def _forzar_borrado(func: Any, path: str, _exc: Any) -> None:
+    # Los Excel subidos se guardaban como solo lectura
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        func(path)
+    except OSError:
+        pass
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# PREVISUALIZAR / APLICAR / ESTADO / HISTORIAL
+# ═════════════════════════════════════════════════════════════════════════════
+
+CLAVES_CONTADORES_DIFF = ("nuevos", "eliminados", "cambios_estado", "cambios_datos", "sin_cambios")
+
 
 def _limpiar_previews_expiradas(db: Session) -> None:
     corte = datetime.now() - timedelta(hours=1)
@@ -1070,6 +1520,8 @@ def _limpiar_previews_expiradas(db: Session) -> None:
         select(InventarioPrevisualizacionExcel).where(InventarioPrevisualizacionExcel.expira_en < corte)
     ).all()
     for p in viejas:
+        if p.estado_aplicacion == "aplicando":
+            continue
         if p.ruta_archivo_tmp and os.path.exists(p.ruta_archivo_tmp):
             try:
                 os.remove(p.ruta_archivo_tmp)
@@ -1085,7 +1537,11 @@ def previsualizar_excel_planilla(
     nombre_archivo: str,
     usuario_id: int,
 ) -> Dict[str, Any]:
-    """Valida, parsea y guarda previsualización en BD (TTL 15 min) sin alterar inventario real."""
+    """Valida, parsea y guarda previsualización en BD (TTL 15 min) sin alterar inventario real.
+
+    En planillas app-managed el Excel se lee en memoria y no se escribe a disco:
+    la aplicación usa las filas ya parseadas guardadas con el token.
+    """
     planilla = db.get(InventarioPlanilla, planilla_id)
     if not planilla or not planilla.activa:
         raise HTTPException(status_code=404, detail="Planilla no encontrada o inactiva.")
@@ -1106,15 +1562,20 @@ def previsualizar_excel_planilla(
     if not contenido_bytes:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="El archivo está vacío.")
 
-    dir_tmp = os.path.join(DIR_CARGAS_EXCEL, f"planilla_{planilla_id}", "tmp")
-    os.makedirs(dir_tmp, exist_ok=True)
     token = uuid.uuid4().hex
-    ruta_tmp = os.path.join(dir_tmp, f"{token}_{nombre_limpio}")
-    with open(ruta_tmp, "wb") as f:
-        f.write(contenido_bytes)
+    ruta_tmp: Optional[str] = None
+    if planilla.fuente != "app":
+        # Planillas basadas en archivo: el Excel subido pasará a ser la fuente de datos.
+        dir_tmp = os.path.join(DIR_CARGAS_EXCEL, f"planilla_{planilla_id}", "tmp")
+        os.makedirs(dir_tmp, exist_ok=True)
+        ruta_tmp = os.path.join(dir_tmp, f"{token}_{nombre_limpio}")
+        with open(ruta_tmp, "wb") as f:
+            f.write(contenido_bytes)
 
     try:
-        filas, advertencias, resumen = parsear_archivo_planilla(ruta_tmp, planilla)
+        filas, advertencias, resumen = parsear_archivo_planilla(io.BytesIO(contenido_bytes), planilla)
+        if planilla.fuente == "app" and resumen.get("formato"):
+            resumen["marcas_id_heredadas"] = heredar_marcas_bd(db, planilla_id, filas)
         filas_actuales = _obtener_filas_actuales_planilla(db, planilla)
         diff = _calcular_diff(filas, filas_actuales)
         movimientos_app = _detectar_movimientos_app_post_carga(db, planilla_id, filas)
@@ -1135,7 +1596,8 @@ def previsualizar_excel_planilla(
             diff=diff,
             advertencias=advertencias,
             movimientos_app=movimientos_app,
-            filas_parseadas=filas,
+            # Sin claves vacías: reduce el JSONB (~5 MB) y el INSERT trata la clave ausente como NULL
+            filas_parseadas=[{k: v for k, v in f.items() if v not in (None, "")} for f in filas],
             usado=False,
         )
         db.add(prev)
@@ -1161,11 +1623,13 @@ def previsualizar_excel_planilla(
                 "sin_descripcion_total": len(advertencias["sin_descripcion"]),
                 "salidas_sin_despacho": advertencias["salidas_sin_despacho"][:150],
                 "salidas_sin_despacho_total": len(advertencias["salidas_sin_despacho"]),
+                "colores_no_reconocidos": advertencias.get("colores_no_reconocidos", [])[:150],
+                "colores_no_reconocidos_total": len(advertencias.get("colores_no_reconocidos", [])),
             },
             "movimientos_app": movimientos_app,
         }
     except Exception:
-        if os.path.exists(ruta_tmp):
+        if ruta_tmp and os.path.exists(ruta_tmp):
             try:
                 os.remove(ruta_tmp)
             except OSError:
@@ -1174,69 +1638,7 @@ def previsualizar_excel_planilla(
         raise
 
 
-def _serializar_registros_backup(db: Session, planilla_id: int) -> List[Dict[str, Any]]:
-    regs = db.scalars(
-        select(InventarioRegistro).where(InventarioRegistro.planilla_id == planilla_id).order_by(InventarioRegistro.id.asc())
-    ).all()
-    res = []
-    for r in regs:
-        res.append({
-            "planilla_id": r.planilla_id,
-            "hoja": r.hoja,
-            "estado": r.estado,
-            "fecha": r.fecha.isoformat() if r.fecha else None,
-            "numero_orden": r.numero_orden,
-            "codigo_barras": r.codigo_barras,
-            "descripcion": r.descripcion,
-            "cantidad": r.cantidad,
-            "id_equipo": r.id_equipo,
-            "serial": r.serial,
-            "concatenado": r.concatenado,
-            "oficina": r.oficina,
-            "tecnico": r.tecnico,
-            "fecha_despacho": r.fecha_despacho.isoformat() if r.fecha_despacho else None,
-            "observacion": r.observacion,
-            "numero_orden_despacho": r.numero_orden_despacho,
-            "oficina_instalada": r.oficina_instalada,
-            "fecha_instalacion": r.fecha_instalacion.isoformat() if r.fecha_instalacion else None,
-            "etiqueta_color": r.etiqueta_color,
-            "datos_extra": r.datos_extra,
-            "creado_en": r.creado_en.isoformat() if r.creado_en else None,
-            "actualizado_en": r.actualizado_en.isoformat() if r.actualizado_en else None,
-            "creado_por_id": r.creado_por_id,
-            "motivo_devolucion": r.motivo_devolucion,
-            "motivo_anulacion": r.motivo_anulacion,
-            "anulado_en": r.anulado_en.isoformat() if r.anulado_en else None,
-            "anulado_por_id": r.anulado_por_id,
-        })
-    return res
-
-
-def _parse_iso_date(val: Any) -> Optional[date]:
-    if not val:
-        return None
-    if isinstance(val, date) and not isinstance(val, datetime):
-        return val
-    try:
-        return date.fromisoformat(str(val)[:10])
-    except ValueError:
-        return None
-
-
-def _parse_iso_dt(val: Any) -> Optional[datetime]:
-    if not val:
-        return None
-    if isinstance(val, datetime):
-        return val
-    try:
-        return datetime.fromisoformat(str(val))
-    except ValueError:
-        return None
-
-
 def _obtener_ruta_destino_excel_planilla(planilla: InventarioPlanilla) -> str:
-    if planilla.fuente == "app":
-        return obtener_ruta_excel_vivo_objetivo(planilla.id)
     ruta_actual, _ = resolver_ruta_excel(planilla_id=planilla.id, planilla_nombre=planilla.nombre)
     if ruta_actual and os.path.exists(ruta_actual):
         return ruta_actual
@@ -1245,37 +1647,66 @@ def _obtener_ruta_destino_excel_planilla(planilla: InventarioPlanilla) -> str:
     return os.path.join(DIRECTORIOS_DATOS[0], f"{safe_name}.xlsx")
 
 
-def _purgar_respaldos_antiguos(db: Session, planilla_id: int, mantener: int = MAX_RESPALDOS_POR_PLANILLA) -> None:
-    cargas = db.scalars(
-        select(InventarioCargaExcel)
-        .where(InventarioCargaExcel.planilla_id == planilla_id)
-        .order_by(InventarioCargaExcel.fecha.desc(), InventarioCargaExcel.id.desc())
-    ).all()
+# INSERT masivo 100 % en el servidor: las filas ya parseadas viven en el JSONB del
+# token, así que se expanden con jsonb_array_elements sin pasar por Python ni por la
+# red (~5 MB para ~10.000 filas). LEFT() respeta el largo de cada columna.
+_SQL_INSERT_DESDE_PREVIEW = text("""
+INSERT INTO inventario_registros (
+    planilla_id, hoja, estado, fecha, numero_orden, codigo_barras, descripcion,
+    cantidad, id_equipo, serial, concatenado, oficina, tecnico, fecha_despacho,
+    observacion, numero_orden_despacho, oficina_instalada, fecha_instalacion,
+    etiqueta_color, datos_extra, creado_en, actualizado_en, creado_por_id
+)
+SELECT
+    :pid,
+    LEFT(COALESCE(NULLIF(f->>'hoja', ''), 'BASE DE DATOS PARA INVENTARIO F'), 60),
+    LEFT(COALESCE(NULLIF(f->>'estado', ''), 'stock'), 20),
+    NULLIF(f->>'fecha', '')::date,
+    LEFT(NULLIF(f->>'numero_orden', ''), 100),
+    LEFT(NULLIF(f->>'codigo_barras', ''), 100),
+    LEFT(COALESCE(NULLIF(f->>'descripcion', ''), 'SIN DESCRIPCION'), 255),
+    GREATEST(COALESCE(NULLIF(f->>'cantidad', '')::numeric::int, 1), 1),
+    LEFT(NULLIF(f->>'id_equipo', ''), 60),
+    LEFT(NULLIF(f->>'serial', ''), 120),
+    LEFT(NULLIF(f->>'concatenado', ''), 200),
+    LEFT(NULLIF(f->>'oficina', ''), 120),
+    LEFT(NULLIF(f->>'tecnico', ''), 120),
+    NULLIF(f->>'fecha_despacho', '')::date,
+    LEFT(NULLIF(f->>'observacion', ''), 255),
+    LEFT(NULLIF(f->>'numero_orden_despacho', ''), 100),
+    LEFT(NULLIF(f->>'oficina_instalada', ''), 120),
+    NULLIF(f->>'fecha_instalacion', '')::date,
+    LEFT(NULLIF(f->>'etiqueta_color', ''), 20),
+    jsonb_strip_nulls(jsonb_build_object(
+        'fila_excel', f->'fila_excel', 'marcas', f->'marcas', 'color_no_reconocido', f->'color_no_reconocido'
+    )),
+    :ahora, :ahora, :uid
+FROM inventario_previsualizaciones_excel p
+CROSS JOIN LATERAL jsonb_array_elements(p.filas_parseadas) WITH ORDINALITY AS e(f, n)
+WHERE p.token = :tok
+ORDER BY e.n
+""")
 
-    for old in cargas[mantener:]:
-        for path_attr in (old.ruta_respaldo_excel, old.ruta_archivo_original):
-            if path_attr and os.path.exists(path_attr):
-                try:
-                    os.chmod(path_attr, stat.S_IWRITE | stat.S_IREAD)
-                    os.remove(path_attr)
-                except OSError:
-                    pass
-        db.delete(old)
 
-
-def aplicar_excel_planilla(
+def _aplicar_en_transaccion(
     db: Session,
     planilla_id: int,
     token: str,
     usuario_id: int,
     usuario_nombre: str,
 ) -> Dict[str, Any]:
-    """Aplica la vista previa en UNA sola transacción con pg_advisory_xact_lock y respaldo automático."""
+    """Reemplazo completo del inventario de la planilla en UNA transacción.
+
+    DELETE de los registros de la planilla + un INSERT ... SELECT masivo que expande
+    en el servidor las filas ya parseadas de la vista previa. Sin respaldo previo: el administrador conserva
+    su Excel descargado.
+    """
+    t0 = time.perf_counter()
     advisory_lock_planilla(db, planilla_id)
 
     planilla = db.get(InventarioPlanilla, planilla_id)
     if not planilla or not planilla.activa:
-        raise HTTPException(status_code=404, detail="Planilla no encontrada o inactiva.")
+        raise HTTPException(status_code=404, detail="La planilla no existe o está inactiva.")
 
     prev = db.scalar(
         select(InventarioPrevisualizacionExcel)
@@ -1283,94 +1714,55 @@ def aplicar_excel_planilla(
         .with_for_update()
     )
     if not prev or prev.planilla_id != planilla_id:
-        raise HTTPException(status_code=404, detail="Token de previsualización no válido para esta planilla.")
+        raise HTTPException(status_code=410, detail="La vista previa expiró, vuelve a subir el archivo.")
     if prev.usado:
-        raise HTTPException(status_code=409, detail="Esta vista previa ya fue aplicada anteriormente.")
-    if prev.expira_en < datetime.now():
-        raise HTTPException(status_code=410, detail="La vista previa expiró (15 minutos). Sube el archivo nuevamente.")
-    if not os.path.exists(prev.ruta_archivo_tmp):
-        raise HTTPException(status_code=404, detail="El archivo temporal de previsualización ya no está disponible.")
+        raise HTTPException(status_code=409, detail="Esta vista previa ya fue aplicada.")
 
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    dir_planilla = os.path.join(DIR_CARGAS_EXCEL, f"planilla_{planilla_id}")
-    dir_subidos = os.path.join(dir_planilla, "subidos")
-    dir_respaldos = os.path.join(dir_planilla, "respaldos")
-    os.makedirs(dir_subidos, exist_ok=True)
-    os.makedirs(dir_respaldos, exist_ok=True)
-
-    ruta_destino = _obtener_ruta_destino_excel_planilla(planilla)
-    os.makedirs(os.path.dirname(ruta_destino), exist_ok=True)
-
-    # 1. Respaldo del estado actual antes de sobrescribir
-    ruta_respaldo_excel: Optional[str] = None
-    if os.path.exists(ruta_destino):
-        ruta_respaldo_excel = os.path.join(dir_respaldos, f"backup_{ts}_{os.path.basename(ruta_destino)}")
-        shutil.copy2(ruta_destino, ruta_respaldo_excel)
-
-    respaldo_registros = _serializar_registros_backup(db, planilla_id) if planilla.fuente == "app" else None
-
-    # 2. Guardar copia de solo lectura del archivo subido en historial
-    ruta_original_hist = os.path.join(dir_subidos, f"{ts}_{prev.nombre_archivo}")
-    shutil.copy2(prev.ruta_archivo_tmp, ruta_original_hist)
-    try:
-        os.chmod(ruta_original_hist, stat.S_IREAD)
-    except OSError:
-        pass
-
-    # 3. Reemplazar inventario según el tipo de planilla
-    filas = prev.filas_parseadas or []
     resumen = prev.resumen or {}
+    # Solo los contadores del diff (sin bajar las listas de detalle)
+    fila_cont = db.execute(
+        text(
+            "SELECT " + ", ".join(f"COALESCE((diff->>'{k}')::int, 0)" for k in CLAVES_CONTADORES_DIFF)
+            + " FROM inventario_previsualizaciones_excel WHERE token = :tok"
+        ),
+        {"tok": token},
+    ).one()
+    contadores = dict(zip(CLAVES_CONTADORES_DIFF, (int(v) for v in fila_cont)))
+    tiempos: Dict[str, int] = {}
 
     if planilla.fuente == "app":
-        db.execute(delete(InventarioRegistro).where(InventarioRegistro.planilla_id == planilla_id))
-        ahora = datetime.now()
-        mappings = []
-        for f in filas:
-            mappings.append({
-                "planilla_id": planilla_id,
-                "hoja": f.get("hoja") or "BASE DE DATOS PARA INVENTARIO F",
-                "estado": f.get("estado") or "stock",
-                "fecha": _parse_iso_date(f.get("fecha")),
-                "numero_orden": f.get("numero_orden"),
-                "codigo_barras": f.get("codigo_barras"),
-                "descripcion": (f.get("descripcion") or "SIN DESCRIPCION")[:255],
-                "cantidad": int(f.get("cantidad") or 1),
-                "id_equipo": f.get("id_equipo"),
-                "serial": f.get("serial"),
-                "concatenado": f.get("concatenado"),
-                "oficina": f.get("oficina"),
-                "tecnico": f.get("tecnico"),
-                "fecha_despacho": _parse_iso_date(f.get("fecha_despacho")),
-                "observacion": f.get("observacion"),
-                "numero_orden_despacho": f.get("numero_orden_despacho"),
-                "oficina_instalada": f.get("oficina_instalada"),
-                "fecha_instalacion": _parse_iso_date(f.get("fecha_instalacion")),
-                "etiqueta_color": f.get("etiqueta_color"),
-                "datos_extra": {"fila_excel": f.get("fila_excel")},
-                "creado_en": ahora,
-                "actualizado_en": ahora,
-                "creado_por_id": usuario_id,
-            })
-        if mappings:
-            db.bulk_insert_mappings(InventarioRegistro, mappings)
+        t = time.perf_counter()
+        db.execute(text("DELETE FROM inventario_registros WHERE planilla_id = :pid"), {"pid": planilla_id})
+        tiempos["delete_ms"] = int((time.perf_counter() - t) * 1000)
 
-    # 4. Reemplazar el archivo Excel activo/vivo atómicamente
-    tmp_dest = f"{ruta_destino}.tmp.{os.getpid()}"
-    shutil.copy2(prev.ruta_archivo_tmp, tmp_dest)
-    os.replace(tmp_dest, ruta_destino)
+        t = time.perf_counter()
+        ins = db.execute(
+            _SQL_INSERT_DESDE_PREVIEW,
+            {"pid": planilla_id, "tok": token, "ahora": datetime.now(), "uid": usuario_id},
+        )
+        tiempos["insert_ms"] = int((time.perf_counter() - t) * 1000)
+        tiempos["filas_insertadas"] = int(ins.rowcount or 0)
+    else:
+        # Planilla basada en archivo: el Excel subido pasa a ser la fuente de datos.
+        if not prev.ruta_archivo_tmp or not os.path.exists(prev.ruta_archivo_tmp):
+            raise HTTPException(
+                status_code=410,
+                detail="El archivo de la vista previa ya no está en el servidor (posible reinicio). Vuelve a subir el archivo.",
+            )
+        ruta_destino = _obtener_ruta_destino_excel_planilla(planilla)
+        os.makedirs(os.path.dirname(ruta_destino), exist_ok=True)
+        tmp_dest = f"{ruta_destino}.tmp.{os.getpid()}"
+        shutil.move(prev.ruta_archivo_tmp, tmp_dest)
+        os.replace(tmp_dest, ruta_destino)
 
-    # 5. Registrar carga en historial + purgar respaldos antiguos (> 10)
+    ahora_fin = ahora_utc()  # la BD guarda UTC (igual en Render y en local)
     carga = InventarioCargaExcel(
         planilla_id=planilla_id,
         usuario_id=usuario_id,
         usuario_nombre=usuario_nombre,
-        fecha=datetime.now(),
+        fecha=ahora_fin,
         nombre_archivo=prev.nombre_archivo,
-        ruta_archivo_original=ruta_original_hist,
-        ruta_respaldo_excel=ruta_respaldo_excel,
-        respaldo_registros=respaldo_registros,
-        resumen_diff=prev.diff,
-        advertencias=prev.advertencias,
+        resumen_diff=contadores,
         total_equipos=int(resumen.get("total_equipos", 0)),
         bodega=int(resumen.get("bodega", 0)),
         salidas=int(resumen.get("salidas", 0)),
@@ -1382,155 +1774,183 @@ def aplicar_excel_planilla(
     db.add(carga)
     db.flush()
 
-    _purgar_respaldos_antiguos(db, planilla_id, MAX_RESPALDOS_POR_PLANILLA)
-
-    hist = InventarioHistorialMovimiento(
+    db.add(InventarioHistorialMovimiento(
         planilla_id=planilla_id,
         tipo="carga_excel",
         usuario_id=usuario_id,
-        fecha=datetime.now(),
+        fecha=ahora_fin,
         detalle_items={
             "carga_id": carga.id,
             "nombre_archivo": prev.nombre_archivo,
             "resumen": resumen,
-            "diff": {
-                k: prev.diff.get(k)
-                for k in ("nuevos", "eliminados", "cambios_estado", "cambios_datos", "sin_cambios")
-                if prev.diff
-            },
+            "diff": contadores,
         },
         resumen_texto=(
             f"Carga Excel '{prev.nombre_archivo}': {resumen.get('total_equipos', 0)} equipos · "
             f"{resumen.get('bodega', 0)} bodega · {resumen.get('salidas', 0)} salidas"
         ),
-    )
-    db.add(hist)
-    db.flush()
+    ))
 
-    prev.usado = True
-    try:
-        os.remove(prev.ruta_archivo_tmp)
-    except OSError:
-        pass
+    duracion_ms = int((time.perf_counter() - t0) * 1000)
+    carga.duracion_ms = duracion_ms
 
-    if planilla.fuente == "app":
-        guardar_meta_excel_vivo(planilla_id, (int(hist.id), int(carga.id), len(filas)))
-
-    db.commit()
-    invalidar_caches_planilla(planilla_id)
-
-    return {
+    resultado = {
         "ok": True,
         "carga_id": carga.id,
         "planilla_id": planilla_id,
         "nombre_archivo": prev.nombre_archivo,
         "resumen": resumen,
+        "duracion_ms": duracion_ms,
+        "tiempos": tiempos,
         "mensaje": (
             f"Excel cargado: {resumen.get('total_equipos', 0)} equipos · "
             f"{resumen.get('bodega', 0)} en bodega · {resumen.get('salidas', 0)} salidas"
         ),
     }
+    prev.usado = True
+    prev.estado_aplicacion = "aplicada"
+    prev.mensaje_aplicacion = resultado["mensaje"]
+    prev.resultado_aplicacion = resultado
+    db.commit()
+    return resultado
 
 
-def revertir_ultima_carga(
-    db: Session,
-    planilla_id: int,
-    usuario_id: int,
-) -> Dict[str, Any]:
-    """Revierte la última carga aplicada de la planilla restaurando su respaldo BD y Excel."""
-    advisory_lock_planilla(db, planilla_id)
+def _mensaje_error_usuario(exc: BaseException) -> str:
+    """Traduce una excepción técnica a un motivo corto y entendible para el modal."""
+    if isinstance(exc, HTTPException):
+        return str(exc.detail)
+    txt = str(exc).lower()
+    if isinstance(exc, OperationalError) or isinstance(exc, DBAPIError):
+        if "statement timeout" in txt or "canceling statement" in txt:
+            return "La carga tardó demasiado en la base de datos. Intenta de nuevo en unos minutos."
+        if "lock timeout" in txt or "deadlock" in txt:
+            return "Otra operación estaba modificando esta planilla. Intenta de nuevo."
+        if "connection" in txt or "server closed" in txt or "ssl" in txt:
+            return "Se perdió la conexión con la base de datos durante la carga. Intenta de nuevo."
+    if isinstance(exc, IntegrityError):
+        return "Algún dato del Excel no es válido para la base de datos. Revisa el archivo."
+    if isinstance(exc, OSError):
+        return "No se pudo escribir el archivo en el servidor."
+    return "Error inesperado al aplicar la carga."
 
-    planilla = db.get(InventarioPlanilla, planilla_id)
-    if not planilla:
-        raise HTTPException(status_code=404, detail="Planilla no encontrada.")
 
-    carga = db.scalar(
-        select(InventarioCargaExcel)
-        .where(
-            InventarioCargaExcel.planilla_id == planilla_id,
-            InventarioCargaExcel.estado == "aplicada",
-        )
-        .order_by(InventarioCargaExcel.fecha.desc(), InventarioCargaExcel.id.desc())
-        .limit(1)
+def iniciar_aplicacion_excel(db: Session, planilla_id: int, token: str) -> Dict[str, Any]:
+    """Valida el token y lo marca como 'aplicando'. La aplicación real corre en segundo plano."""
+    prev = db.scalar(
+        select(InventarioPrevisualizacionExcel)
+        .where(InventarioPrevisualizacionExcel.token == token)
         .with_for_update()
     )
-    if not carga:
-        raise HTTPException(
-            status_code=404,
-            detail="No hay ninguna carga de Excel activa para revertir en esta planilla.",
-        )
+    if not prev or prev.planilla_id != planilla_id:
+        raise HTTPException(status_code=410, detail="La vista previa expiró, vuelve a subir el archivo.")
+    if prev.usado:
+        raise HTTPException(status_code=409, detail="Esta vista previa ya fue aplicada.")
+    if prev.estado_aplicacion == "aplicando":
+        db.rollback()
+        return {"estado": "aplicando", "token": token}
+    if prev.expira_en < datetime.now():
+        raise HTTPException(status_code=410, detail="La vista previa expiró, vuelve a subir el archivo.")
 
-    if planilla.fuente == "app":
-        if carga.respaldo_registros is None:
-            raise HTTPException(
-                status_code=409,
-                detail="Esta carga no conserva respaldo de registros en BD para revertir.",
-            )
-        db.execute(delete(InventarioRegistro).where(InventarioRegistro.planilla_id == planilla_id))
-        mappings = []
-        for r in carga.respaldo_registros:
-            mappings.append({
-                "planilla_id": planilla_id,
-                "hoja": r.get("hoja") or "INVENTARIO GENERAL",
-                "estado": r.get("estado") or "stock",
-                "fecha": _parse_iso_date(r.get("fecha")),
-                "numero_orden": r.get("numero_orden"),
-                "codigo_barras": r.get("codigo_barras"),
-                "descripcion": r.get("descripcion") or "SIN DESCRIPCION",
-                "cantidad": int(r.get("cantidad") or 1),
-                "id_equipo": r.get("id_equipo"),
-                "serial": r.get("serial"),
-                "concatenado": r.get("concatenado"),
-                "oficina": r.get("oficina"),
-                "tecnico": r.get("tecnico"),
-                "fecha_despacho": _parse_iso_date(r.get("fecha_despacho")),
-                "observacion": r.get("observacion"),
-                "numero_orden_despacho": r.get("numero_orden_despacho"),
-                "oficina_instalada": r.get("oficina_instalada"),
-                "fecha_instalacion": _parse_iso_date(r.get("fecha_instalacion")),
-                "etiqueta_color": r.get("etiqueta_color"),
-                "datos_extra": r.get("datos_extra") or {},
-                "creado_en": _parse_iso_dt(r.get("creado_en")) or datetime.now(),
-                "actualizado_en": _parse_iso_dt(r.get("actualizado_en")) or datetime.now(),
-                "creado_por_id": r.get("creado_por_id"),
-                "motivo_devolucion": r.get("motivo_devolucion"),
-                "motivo_anulacion": r.get("motivo_anulacion"),
-                "anulado_en": _parse_iso_dt(r.get("anulado_en")),
-                "anulado_por_id": r.get("anulado_por_id"),
-            })
-        if mappings:
-            db.bulk_insert_mappings(InventarioRegistro, mappings)
-
-    if carga.ruta_respaldo_excel and os.path.exists(carga.ruta_respaldo_excel):
-        ruta_destino = _obtener_ruta_destino_excel_planilla(planilla)
-        os.makedirs(os.path.dirname(ruta_destino), exist_ok=True)
-        tmp_dest = f"{ruta_destino}.rev.{os.getpid()}"
-        shutil.copy2(carga.ruta_respaldo_excel, tmp_dest)
-        os.replace(tmp_dest, ruta_destino)
-
-    carga.estado = "revertida"
-    carga.revertida_por_id = usuario_id
-    carga.revertida_en = datetime.now()
-
-    hist = InventarioHistorialMovimiento(
-        planilla_id=planilla_id,
-        tipo="reversion_carga",
-        usuario_id=usuario_id,
-        fecha=datetime.now(),
-        detalle_items={"carga_id": carga.id, "nombre_archivo": carga.nombre_archivo},
-        resumen_texto=f"Reversión de carga Excel '{carga.nombre_archivo}' (carga #{carga.id})",
-    )
-    db.add(hist)
+    prev.estado_aplicacion = "aplicando"
+    prev.aplicacion_iniciada_en = datetime.now()
+    prev.mensaje_aplicacion = None
+    prev.resultado_aplicacion = None
     db.commit()
-    invalidar_meta_excel_vivo(planilla_id)
-    invalidar_caches_planilla(planilla_id)
+    return {"estado": "aplicando", "token": token}
 
-    return {
-        "ok": True,
-        "carga_revertida_id": carga.id,
-        "nombre_archivo": carga.nombre_archivo,
-        "mensaje": f"Se revirtió la carga '{carga.nombre_archivo}' y se restauró el estado anterior.",
-    }
+
+def ejecutar_aplicacion_excel(
+    planilla_id: int,
+    token: str,
+    usuario_id: int,
+    usuario_nombre: str,
+) -> None:
+    """Tarea en segundo plano: aplica la carga con su propia sesión y deja el estado en el token."""
+    from app.database import SessionLocal
+    from app.models.usuario import Usuario
+    from app.services.auditoria import registrar_auditoria
+
+    db = SessionLocal()
+    t0 = time.perf_counter()
+    try:
+        try:
+            res = _aplicar_en_transaccion(db, planilla_id, token, usuario_id, usuario_nombre)
+        except Exception as exc:  # noqa: BLE001 — se reporta al usuario y al log
+            db.rollback()
+            mensaje = _mensaje_error_usuario(exc)
+            if isinstance(exc, HTTPException):
+                logger.warning("[CargaExcel] planilla=%s token=%s rechazada: %s", planilla_id, token, exc.detail)
+            else:
+                logger.exception(
+                    "[CargaExcel] planilla=%s token=%s falló tras %.1fs",
+                    planilla_id, token, time.perf_counter() - t0,
+                )
+            prev = db.get(InventarioPrevisualizacionExcel, token)
+            if prev is not None:
+                prev.estado_aplicacion = "error"
+                prev.mensaje_aplicacion = mensaje
+                db.commit()
+            try:
+                actor = db.get(Usuario, usuario_id)
+                if actor:
+                    registrar_auditoria(
+                        db, actor=actor, usuario_objetivo=None, accion="INVENTARIO_CARGAR_EXCEL",
+                        detalle=f"{mensaje} (Planilla id={planilla_id}) [{type(exc).__name__}: {str(exc)[:300]}]",
+                        resultado="fallido",
+                    )
+            except Exception:
+                db.rollback()
+            return
+
+        logger.info(
+            "[CargaExcel] planilla=%s aplicada en %d ms (%s) · %s",
+            planilla_id, res["duracion_ms"], res.get("tiempos"), res["mensaje"],
+        )
+        try:
+            invalidar_meta_excel_vivo(planilla_id)  # el Excel vivo se regenera desde BD al descargar
+            invalidar_caches_planilla(planilla_id)
+        except Exception:
+            logger.exception("[CargaExcel] No se pudieron invalidar cachés de planilla %s", planilla_id)
+        try:
+            actor = db.get(Usuario, usuario_id)
+            if actor:
+                registrar_auditoria(
+                    db, actor=actor, usuario_objetivo=None, accion="INVENTARIO_CARGAR_EXCEL",
+                    detalle=res["mensaje"] + f" (Planilla id={planilla_id}, archivo={res['nombre_archivo']}, {res['duracion_ms']} ms)",
+                    resultado="exitoso",
+                )
+        except Exception:
+            db.rollback()
+            logger.exception("[CargaExcel] No se pudo registrar auditoría de carga %s", res.get("carga_id"))
+    finally:
+        db.close()
+
+
+# Si la tarea quedó 'aplicando' más de este tiempo, el proceso murió (reinicio/deploy):
+# la transacción no se confirmó y el inventario quedó intacto.
+_MAX_MINUTOS_APLICANDO = 10
+
+
+def obtener_estado_aplicacion(db: Session, planilla_id: int, token: str) -> Dict[str, Any]:
+    prev = db.get(InventarioPrevisualizacionExcel, token)
+    if not prev or prev.planilla_id != planilla_id:
+        raise HTTPException(status_code=410, detail="La vista previa expiró, vuelve a subir el archivo.")
+
+    estado = prev.estado_aplicacion or ("aplicada" if prev.usado else "pendiente")
+    if (
+        estado == "aplicando"
+        and prev.aplicacion_iniciada_en
+        and datetime.now() - prev.aplicacion_iniciada_en > timedelta(minutes=_MAX_MINUTOS_APLICANDO)
+    ):
+        return {
+            "estado": "error",
+            "mensaje": "La carga se interrumpió (el servidor se reinició). El inventario no cambió; vuelve a subir el archivo.",
+        }
+    out: Dict[str, Any] = {"estado": estado, "mensaje": prev.mensaje_aplicacion}
+    if estado == "aplicada" and prev.resultado_aplicacion:
+        out.update(prev.resultado_aplicacion)
+        out["estado"] = "aplicada"
+    return out
 
 
 def listar_cargas_planilla(db: Session, planilla_id: int) -> Dict[str, Any]:
@@ -1540,10 +1960,8 @@ def listar_cargas_planilla(db: Session, planilla_id: int) -> Dict[str, Any]:
         .order_by(InventarioCargaExcel.fecha.desc(), InventarioCargaExcel.id.desc())
         .limit(20)
     ).all()
-    tiene_revertible = any(c.estado == "aplicada" for c in cargas)
     return {
         "planilla_id": planilla_id,
-        "tiene_revertible": tiene_revertible,
         "cargas": [
             {
                 "id": c.id,
@@ -1551,14 +1969,14 @@ def listar_cargas_planilla(db: Session, planilla_id: int) -> Dict[str, Any]:
                 "nombre_archivo": c.nombre_archivo,
                 "usuario_id": c.usuario_id,
                 "usuario_nombre": c.usuario_nombre,
+                "diferencias": c.resumen_diff or {},
                 "total_equipos": c.total_equipos,
                 "bodega": c.bodega,
                 "salidas": c.salidas,
                 "pendientes": c.pendientes,
                 "instaladas": c.instaladas,
                 "prestamos": c.prestamos,
-                "estado": c.estado,
-                "revertida_en": c.revertida_en.isoformat() if c.revertida_en else None,
+                "duracion_ms": c.duracion_ms,
             }
             for c in cargas
         ],

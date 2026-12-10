@@ -10,8 +10,6 @@ import {
   buscarEnExcel,
   guardarSalidaRegistro,
   descargarExcelPlanilla,
-  listarCargasExcel,
-  revertirUltimaCargaExcel,
 } from '../services/inventario';
 import MantenimientoView from '../components/inventario/mantenimiento/MantenimientoView';
 import MenuLateralInventario from '../components/inventario/MenuLateralInventario';
@@ -63,13 +61,10 @@ export default function Inventario() {
   const [cargandoPlanillas, setCargandoPlanillas] = useState(false);
   const [planillaSeleccionada, setPlanillaSeleccionada] = useState(null); // null = home
 
-  // ── Menú Excel dropdown, Subir Excel y Reversión ──────────────────────────
+  // ── Menú Excel dropdown y Subir Excel ──────────────────────────
   const [menuExcelAbierto, setMenuExcelAbierto] = useState(false);
   const menuExcelRef = useRef(null);
   const [modalSubirExcel, setModalSubirExcel] = useState(false);
-  const [modalRevertir, setModalRevertir] = useState(false);
-  const [revirtiendo, setRevirtiendo] = useState(false);
-  const [cargasInfo, setCargasInfo] = useState({ tiene_revertible: false, cargas: [] });
   const [descargandoExcel, setDescargandoExcel] = useState(false);
   const [ultimaActualizacion, setUltimaActualizacion] = useState('');
   const [alertaQuery, setAlertaQuery] = useState(null); // { serial, fila } desde Dashboard
@@ -147,16 +142,6 @@ export default function Inventario() {
     };
     document.addEventListener('mousedown', onDocClick);
     return () => document.removeEventListener('mousedown', onDocClick);
-  }, []);
-
-  const cargarHistorialCargas = useCallback(async (pid) => {
-    if (!pid) return;
-    try {
-      const resp = await listarCargasExcel(pid);
-      setCargasInfo(resp);
-    } catch {
-      setCargasInfo({ tiene_revertible: false, cargas: [] });
-    }
   }, []);
 
   // ── Cargar ficha SGC para botón Volver ────────────────────────────────────
@@ -256,7 +241,6 @@ export default function Inventario() {
     setEstadoFiltro('todos');
     if (planillaSeleccionada) {
       cargarExcel('', planillaSeleccionada, { pagina: 1, q: '', estado: 'todos' });
-      cargarHistorialCargas(planillaSeleccionada.id);
     }
     cargarPlanillas();
   };
@@ -277,32 +261,6 @@ export default function Inventario() {
       setDescargandoExcel(false);
     }
   };
-
-  const handleConfirmarRevertir = async () => {
-    if (!planillaSeleccionada || revirtiendo) return;
-    setRevirtiendo(true);
-    try {
-      const resp = await revertirUltimaCargaExcel(planillaSeleccionada.id);
-      setModalRevertir(false);
-      mostrarToast(resp?.mensaje || 'Carga revertida correctamente.');
-      setRefreshMenuCounter((c) => c + 1);
-      setPaginaActual(1);
-      cargarExcel('', planillaSeleccionada, { pagina: 1 });
-      cargarHistorialCargas(planillaSeleccionada.id);
-      cargarPlanillas();
-    } catch (err) {
-      setError(formatApiError(err, 'No se pudo revertir la última carga.'));
-    } finally {
-      setRevirtiendo(false);
-    }
-  };
-
-  // Cargar historial de cargas una sola vez al seleccionar planilla (sin polling)
-  const planillaSelId = planillaSeleccionada?.id;
-  useEffect(() => {
-    if (!planillaSelId) return;
-    cargarHistorialCargas(planillaSelId);
-  }, [planillaSelId, cargarHistorialCargas]);
 
   // Abrir planilla automáticamente si viene ?planilla=<id> (ej. clic en alerta del Dashboard)
   useEffect(() => {
@@ -877,21 +835,6 @@ export default function Inventario() {
                 >
                   ⬇ {descargandoExcel ? 'Descargando...' : 'Descargar Excel actualizado'}
                 </button>
-                {puedeEditar && cargasInfo.tiene_revertible && (
-                  <>
-                    <div className="sgc-inv-dropdown-sep" />
-                    <button
-                      type="button"
-                      className="sgc-inv-dropdown-item sgc-inv-dropdown-item--danger"
-                      onClick={() => {
-                        setMenuExcelAbierto(false);
-                        setModalRevertir(true);
-                      }}
-                    >
-                      ↺ Revertir última carga
-                    </button>
-                  </>
-                )}
               </div>
             )}
           </div>
@@ -975,8 +918,16 @@ export default function Inventario() {
               Última actualización: {ultimaActualizacion}
             </span>
           )}
-          <span className="sgc-inv-badge-archivo" title={excelData.archivo || ''}>
+          <span
+            className="sgc-inv-badge-archivo"
+            title={
+              excelData.archivo_fecha_carga
+                ? `Último archivo cargado: ${excelData.archivo} (${excelData.archivo_fecha_carga})`
+                : excelData.archivo || ''
+            }
+          >
             📁 {excelData.archivo || (planillaSeleccionada ? `${planillaSeleccionada.nombre}.xlsx` : 'inventario.xlsx')}
+            {excelData.archivo_fecha_carga ? ` · cargado ${excelData.archivo_fecha_carga}` : ''}
           </span>
           {excelData.existe && (
             <span className="sgc-inv-badge-filas">{Number(excelData.total_filas || 0).toLocaleString('es-CO')} registros</span>
@@ -1033,6 +984,26 @@ export default function Inventario() {
             </div>
           )}
 
+          {/* Filtros rápidos por la columna ESTADO (planillas de la app) */}
+          {excelData.filtros_estado?.length > 0 && (
+            <div className="sgc-inv-hojas-bar">
+              <span className="sgc-inv-hojas-label">Estado:</span>
+              <div className="sgc-inv-hojas-pills">
+                {excelData.filtros_estado.map((f) => (
+                  <button
+                    key={f.valor}
+                    type="button"
+                    className={`sgc-inv-hoja-pill ${estadoFiltro === f.valor ? 'sgc-inv-hoja-pill--activa' : ''}`}
+                    onClick={() => handleCambiarEstadoFiltro(f.valor)}
+                    disabled={cargandoExcel}
+                  >
+                    {f.etiqueta} ({Number(f.cantidad || 0).toLocaleString('es-CO')})
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Barra simple de búsqueda + filtro estado + filas/página */}
           <form className="sgc-inv-servidor-filtros" onSubmit={handleEjecutarBusquedaTabla}>
             <div className="sgc-inv-servidor-search">
@@ -1049,6 +1020,7 @@ export default function Inventario() {
             </div>
 
             <div className="sgc-inv-servidor-selects">
+              {!excelData.filtros_estado?.length && (
               <label className="sgc-inv-servidor-lbl">
                 Estado:
                 <select
@@ -1062,6 +1034,7 @@ export default function Inventario() {
                   <option value="prestamo">Préstamo</option>
                 </select>
               </label>
+              )}
 
               <label className="sgc-inv-servidor-lbl">
                 Filas:
@@ -1481,45 +1454,6 @@ export default function Inventario() {
         />
       )}
 
-      {/* ── Modal Confirmar Reversión de Última Carga ── */}
-      {modalRevertir && (() => {
-        const ultimaAplicada = cargasInfo.cargas?.find((c) => c.estado === 'aplicada');
-        return (
-          <div className="sgc-inv-modal-backdrop" onClick={() => !revirtiendo && setModalRevertir(false)}>
-            <div className="sgc-inv-modal-confirm" onClick={(e) => e.stopPropagation()}>
-              <h3>↺ Revertir última carga de Excel</h3>
-              <p>
-                Esta acción restaurará el inventario y el archivo Excel al estado inmediatamente anterior a la última carga aplicada.
-              </p>
-              {ultimaAplicada && (
-                <div className="sgc-inv-modal-confirm-info">
-                  <div><strong>Archivo cargado:</strong> {ultimaAplicada.nombre_archivo}</div>
-                  <div><strong>Fecha:</strong> {new Date(ultimaAplicada.fecha).toLocaleString('es-CO')}</div>
-                  <div><strong>Equipos:</strong> {Number(ultimaAplicada.total_equipos || 0).toLocaleString('es-CO')}</div>
-                </div>
-              )}
-              <div className="sgc-inv-modal-confirm-actions">
-                <button
-                  type="button"
-                  className="sgc-inv-btn sgc-inv-btn--ghost"
-                  onClick={() => setModalRevertir(false)}
-                  disabled={revirtiendo}
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="button"
-                  className="sgc-inv-btn sgc-inv-btn--danger"
-                  onClick={handleConfirmarRevertir}
-                  disabled={revirtiendo}
-                >
-                  {revirtiendo ? 'Revirtiendo...' : 'Sí, revertir carga'}
-                </button>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
 
       {/* ── Toast de confirmación ── */}
       {toastMsg && (

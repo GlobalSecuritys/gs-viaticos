@@ -1001,20 +1001,24 @@ def obtener_datos_app_desde_bd(
     from sqlalchemy import text
     from app.services.inventario_excel_sync import obtener_ruta_excel_vivo_objetivo
 
-    hojas = ["TODOS", "INVENTARIO GENERAL", "SALIDAS ", "PRÉSTAMOS"]
-    hoja_norm = _normalizar_nombre_hoja(hoja) if hoja else "TODOS"
-    if hoja_norm == "INVENTARIO GENERAL":
-        hoja_activa = "INVENTARIO GENERAL"
-        cond_estado = "estado = 'stock'"
-    elif hoja_norm == "SALIDAS":
-        hoja_activa = "SALIDAS "
-        cond_estado = "estado IN ('pendiente', 'instalado')"
-    elif hoja_norm in ("PRESTAMOS", "PRÉSTAMOS"):
-        hoja_activa = "PRÉSTAMOS"
-        cond_estado = "estado = 'prestamo'"
-    else:
-        hoja_activa = "TODOS"
-        cond_estado = "1=1"
+    # Hoja real del Excel cargado (p. ej. "INVENTARIO") y conteo por ESTADO para los filtros
+    # rápidos; archivo y fecha de la última carga (no el nombre del Excel vivo).
+    conteo_hoja = db.execute(
+        text(
+            "SELECT hoja, estado, COUNT(*) FROM inventario_registros "
+            "WHERE planilla_id = :pid AND anulado_en IS NULL GROUP BY 1, 2"
+        ),
+        {"pid": planilla_id},
+    ).fetchall()
+    por_hoja: Dict[str, int] = {}
+    por_estado: Dict[str, int] = {}
+    for h_, e_, n_ in conteo_hoja:
+        por_hoja[h_ or ""] = por_hoja.get(h_ or "", 0) + int(n_)
+        por_estado[e_ or "stock"] = por_estado.get(e_ or "stock", 0) + int(n_)
+    hoja_real = max(por_hoja, key=por_hoja.get) if por_hoja else "INVENTARIO"
+    hojas = [hoja_real]
+    hoja_activa = hoja_real
+    cond_estado = "1=1"
 
     est_norm = (estado or "").strip().lower()
     if est_norm and est_norm != "todos":
@@ -1045,12 +1049,10 @@ def obtener_datos_app_desde_bd(
         cond_extra += " AND UPPER(COALESCE(serial, '')) LIKE :sfil"
         params["sfil"] = f"%{serial_filtro.strip().upper()}%"
         cond_estado = "1=1"
-        hoja_activa = "TODOS"
     if fila_filtro is not None:
         cond_extra += " AND (datos_extra->>'fila_excel')::int = :fxl"
         params["fxl"] = int(fila_filtro)
         cond_estado = "1=1"
-        hoja_activa = "TODOS"
 
     where_sql = f"planilla_id = :pid AND anulado_en IS NULL AND ({cond_estado}){cond_extra}"
 
@@ -1059,8 +1061,7 @@ def obtener_datos_app_desde_bd(
             "SELECT id, estado, fecha, numero_orden, codigo_barras, descripcion, cantidad, "
             "id_equipo, serial, oficina, tecnico, fecha_despacho, observacion, "
             "numero_orden_despacho, oficina_instalada, fecha_instalacion, etiqueta_color, datos_extra, "
-            "COUNT(*) OVER() AS _total_filas, "
-            "EXISTS(SELECT 1 FROM inventario_registros WHERE planilla_id = :pid AND estado = 'prestamo' AND anulado_en IS NULL) AS _tiene_prest "
+            "COUNT(*) OVER() AS _total_filas "
             f"FROM inventario_registros WHERE {where_sql} "
             "ORDER BY id ASC LIMIT :lim OFFSET :off"
         ),
@@ -1069,7 +1070,6 @@ def obtener_datos_app_desde_bd(
 
     if rows:
         total_filas = int(rows[0][18] or 0)
-        tiene_prest = bool(rows[0][19])
         rows_data = [r[:18] for r in rows]
     else:
         total_filas = (
@@ -1077,19 +1077,31 @@ def obtener_datos_app_desde_bd(
             if int(offset) > 0
             else 0
         )
-        tiene_prest = bool(
-            db.execute(
-                text(
-                    "SELECT EXISTS(SELECT 1 FROM inventario_registros "
-                    "WHERE planilla_id = :pid AND estado = 'prestamo' AND anulado_en IS NULL)"
-                ),
-                {"pid": planilla_id},
-            ).scalar()
-        )
         rows_data = []
 
-    ruta_vivo = obtener_ruta_excel_vivo_objetivo(planilla_id)
-    arch_nombre = os.path.basename(ruta_vivo) if ruta_vivo else f"planilla_{planilla_id}.xlsx"
+    from app.services.hora_bogota import fmt_bogota
+
+    ult = db.execute(
+        text(
+            "SELECT nombre_archivo, fecha FROM inventario_cargas_excel "
+            "WHERE planilla_id = :pid AND estado = 'aplicada' ORDER BY id DESC LIMIT 1"
+        ),
+        {"pid": planilla_id},
+    ).fetchone()
+    if ult:
+        arch_nombre, arch_fecha = ult[0], fmt_bogota(ult[1])
+    else:
+        ruta_vivo = obtener_ruta_excel_vivo_objetivo(planilla_id)
+        arch_nombre = os.path.basename(ruta_vivo) if ruta_vivo else f"planilla_{planilla_id}.xlsx"
+        arch_fecha = None
+    total_pl = sum(por_estado.values())
+    filtros_estado = [
+        {"valor": "todos", "etiqueta": "Todos", "cantidad": total_pl},
+        {"valor": "bodega", "etiqueta": "Bodega", "cantidad": por_estado.get("stock", 0)},
+        {"valor": "pendiente", "etiqueta": "Salidas pendientes", "cantidad": por_estado.get("pendiente", 0)},
+        {"valor": "instalado", "etiqueta": "Salidas instaladas", "cantidad": por_estado.get("instalado", 0)},
+        {"valor": "prestamo", "etiqueta": "Préstamos", "cantidad": por_estado.get("prestamo", 0)},
+    ]
 
     columnas = [
         "FECHA", "DOCUMENTO", "CODIGO DE BARRAS", "DESCRIPCIÓN", "CANTIDAD",
@@ -1099,13 +1111,10 @@ def obtener_datos_app_desde_bd(
     return {
         "existe": True,
         "archivo": arch_nombre,
+        "archivo_fecha_carga": arch_fecha,
         "hojas": hojas,
-        "hojas_meta": {
-            "TODOS": {"vacia": False},
-            "INVENTARIO GENERAL": {"vacia": False},
-            "SALIDAS ": {"vacia": False},
-            "PRÉSTAMOS": {"vacia": not tiene_prest},
-        },
+        "hojas_meta": {hoja_real: {"vacia": False}},
+        "filtros_estado": filtros_estado,
         "hoja_activa": hoja_activa,
         "hoja_vacia": False,
         "columnas": columnas,

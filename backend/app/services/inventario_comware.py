@@ -27,6 +27,10 @@ from app.schemas.inventario_comware import (
     ResumenPlanillaApp,
 )
 
+# Hoja del Excel de Comware (formato principal). El estado vive en la columna ESTADO,
+# así que una salida o devolución ya no cambia la hoja del registro.
+HOJA_INVENTARIO_COMWARE = "INVENTARIO"
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Helpers
@@ -200,7 +204,7 @@ def registrar_entrada(
                 id_equipo = id_equipos[i].strip() if i < len(id_equipos) else None
                 reg = InventarioRegistro(
                     planilla_id=planilla_id,
-                    hoja="INVENTARIO GENERAL",
+                    hoja=HOJA_INVENTARIO_COMWARE,
                     estado="stock",
                     fecha=fecha,
                     numero_orden=datos.numero_orden,
@@ -229,7 +233,7 @@ def registrar_entrada(
             for _ in range(cantidad):
                 reg = InventarioRegistro(
                     planilla_id=planilla_id,
-                    hoja="INVENTARIO GENERAL",
+                    hoja=HOJA_INVENTARIO_COMWARE,
                     estado="stock",
                     fecha=fecha,
                     numero_orden=datos.numero_orden,
@@ -390,7 +394,6 @@ def _aplicar_despacho(
     numero_orden: Optional[str],
 ) -> None:
     reg.estado = "pendiente"
-    reg.hoja = "SALIDAS "
     reg.tecnico = tecnico
     reg.oficina = oficina
     reg.fecha_despacho = fecha_despacho
@@ -474,7 +477,6 @@ def devolver_a_bodega(
         )
 
     reg.estado = "stock"
-    reg.hoja = "INVENTARIO GENERAL"
     reg.motivo_devolucion = motivo.strip()
     reg.tecnico = None
     reg.oficina = None

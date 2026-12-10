@@ -6,15 +6,13 @@ Principio:
   automáticamente después de cada movimiento (entrada, salida, instalación,
   devolución, anulación, carga, reversión).
 
-Formato soportado en Excel vivo:
-  - Formato nuevo (1 sola hoja): "BASE DE DATOS PARA INVENTARIO F" / "...FINAL"
-    Columnas A-O con colores preservados:
-      * Salidas (pendiente/instalado): relleno verde (#ADEBB8 o etiqueta_color)
-      * Préstamos (estado='prestamo'): relleno lila #9999FF
-      * Bodega con etiqueta cyan: #E0F7FA
-    Fórmula CONCATENADO: =CONCATENATE("GSBCOM","-",G<row>,"-","SN",F<row>)
-  - Compatibilidad mientras exista plantilla previa de 31 hojas en disco:
-    actualiza "INVENTARIO GENERAL" y "SALIDAS " usando la nueva fórmula CONCATENADO.
+Formato del Excel vivo (el mismo formato principal que acepta la carga, así
+el archivo descargado se puede volver a subir):
+  - Hoja INVENTARIO con la tabla de Excel "Inventario" y las columnas
+    FILA EXCEL ORIGINAL ... ESTADO, COLOR ORIGINAL.
+  - DOCUMENTO, CODIGO DE BARRAS, ID. EQUIPO y SERIALES GSB como texto.
+  - Las filas llevan el color de su estado (verde salida, lila préstamo,
+    cyan en bodega con esa etiqueta).
 """
 
 import json
@@ -37,16 +35,14 @@ logger = logging.getLogger("inventario.sync")
 
 # ── Rutas ─────────────────────────────────────────────────────────────────────
 BASE_DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "data"))
-PLANTILLA_COMWARE_PATH = os.path.join(
-    BASE_DATA_DIR, "migracion_inventario", "INVENTARIO GSB_COMWARE  RTC 2026.xlsx"
-)
 DIR_VIVO_COMWARE = os.path.join(BASE_DATA_DIR, "inventario_vivo", "comware")
-EXCEL_VIVO_COMWARE = os.path.join(DIR_VIVO_COMWARE, "INVENTARIO GSB_COMWARE RTC 2026 - ACTUAL.xlsx")
+EXCEL_VIVO_COMWARE = os.path.join(DIR_VIVO_COMWARE, "COMWARE_RTC_2026 - ACTUAL.xlsx")
 DIR_HISTORIAL_COMWARE = os.path.join(DIR_VIVO_COMWARE, "historial")
 
 MAX_HISTORIAL_BACKUPS = 30
 PLANILLA_COMWARE_ID = 2
 
+# Hojas del formato anterior de Comware (aún aceptado como alternativo en la carga)
 HOJAS_SINGLE_COMWARE = {
     "BASE DE DATOS PARA INVENTARIO F",
     "BASE DE DATOS PARA INVENTARIO FINAL",
@@ -54,18 +50,11 @@ HOJAS_SINGLE_COMWARE = {
 
 # ── Estilos para celdas reconstruidas ─────────────────────────────────────────
 FONT_ARIAL_NARROW = Font(name="Arial Narrow", size=11)
-FILL_SALIDAS_VERDE = PatternFill(fill_type="solid", start_color="D9EAD3", end_color="D9EAD3")
 FILL_SALIDAS_NUEVO = PatternFill(fill_type="solid", start_color="ADEBB8", end_color="ADEBB8")
 FILL_PRESTAMO_LILA = PatternFill(fill_type="solid", start_color="9999FF", end_color="9999FF")
 FILL_BODEGA_CYAN = PatternFill(fill_type="solid", start_color="E0F7FA", end_color="E0F7FA")
-FILL_BLANCO = PatternFill(fill_type="solid", start_color="FFFFFF", end_color="FFFFFF")
 FILL_NONE = PatternFill(fill_type=None)
 
-CORREOS_COMWARE = [
-    "yuly.gonzalez@comware.com.co",
-    "july.melendez@comware.com.co",
-    "daniel.correa@comware.com.co",
-]
 
 # Estado en memoria por proceso (adicional al chequeo contra BD/disco para multi-worker)
 _estado_en_proceso: Dict[int, Dict[str, Any]] = {}
@@ -340,133 +329,68 @@ def _formatear_celda_fecha(cell, valor) -> None:
         cell.value = None
 
 
-def _escribir_hoja_unica_comware(wb: openpyxl.Workbook, nombre_hoja: str, registros: List[Any]) -> None:
-    """Reconstruye la hoja única 'BASE DE DATOS PARA INVENTARIO F' con columnas A-O y colores."""
-    ws = wb[nombre_hoja]
-    if ws.max_row > 1:
-        ws.delete_rows(2, ws.max_row - 1)
+COLUMNAS_FORMATO_PRINCIPAL = [
+    "FILA EXCEL ORIGINAL", "FECHA", "DOCUMENTO", "CODIGO DE BARRAS", "DESCRIPCIÓN", "CANTIDAD",
+    "ID. EQUIPO", "SERIALES GSB", "CONCATENADO", "OFICINA", "TECNICO", "FECHA DE SALIDA",
+    "OBSERVACION", "NUMERO DE ORDEN DESPACHO", "OFICINA INSTALADA", "FECHA DE INSTALACION",
+    "ESTADO", "COLOR ORIGINAL",
+]
+_ESTADO_TEXTO = {
+    "stock": "Bodega", "pendiente": "Salida - pendiente", "instalado": "Salida - instalada", "prestamo": "Préstamo",
+}
+_COLS_TEXTO = (3, 4, 7, 8)  # DOCUMENTO, CODIGO DE BARRAS, ID. EQUIPO, SERIALES GSB
+
+
+def _crear_workbook_formato_principal(registros: List[Any]) -> openpyxl.Workbook:
+    """Hoja INVENTARIO con la tabla "Inventario" (formato principal de la carga)."""
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "INVENTARIO"
+    for col_idx, h in enumerate(COLUMNAS_FORMATO_PRINCIPAL, start=1):
+        ws.cell(1, col_idx, h).font = Font(name="Arial Narrow", size=11, bold=True)
 
     for idx, row in enumerate(registros, start=2):
         (
-            estado, hoja, etiqueta_color, f_fecha, f_orden, f_cod, f_desc, f_cant,
-            f_eq, f_sn, _, f_ofic, f_tec, f_desp, f_obs, f_ord_desp, f_ofic_inst, f_fecha_inst
+            estado, _hoja, etiqueta_color, f_fecha, f_orden, f_cod, f_desc, f_cant, f_eq, f_sn, f_conc,
+            f_ofic, f_tec, f_desp, f_obs, f_ord_desp, f_ofic_inst, f_fecha_inst, fila_excel, marcas,
         ) = row
-
-        _formatear_celda_fecha(ws.cell(idx, 1), f_fecha)
-        ws.cell(idx, 2, f_orden or "")
-        ws.cell(idx, 3, f_cod or "N/A")
-        ws.cell(idx, 4, f_desc or "")
-        ws.cell(idx, 5, f_cant or 1)
-        ws.cell(idx, 6, f_eq or "N/A")
-        ws.cell(idx, 7, f_sn or "N/A")
-        ws.cell(idx, 8, f'=CONCATENATE("GSBCOM","-",G{idx},"-","SN",F{idx})')
-        ws.cell(idx, 9, f_ofic or "")
-        ws.cell(idx, 10, f_tec or "")
-        _formatear_celda_fecha(ws.cell(idx, 11), f_desp)
-        ws.cell(idx, 12, f_obs or ("UT-GBSCOM" if estado in ("pendiente", "instalado") else ""))
-        ws.cell(idx, 13, f_ord_desp or "")
-        ws.cell(idx, 14, f_ofic_inst or "")
-        _formatear_celda_fecha(ws.cell(idx, 15), f_fecha_inst)
-
-        if estado == "prestamo":
-            row_fill = _fill_desde_hex(etiqueta_color, FILL_PRESTAMO_LILA)
+        marcas = marcas or []
+        if "sin_color" in marcas:
+            color_txt, fill = "Sin color", FILL_NONE
+        elif estado == "prestamo":
+            color_txt, fill = "Lila", _fill_desde_hex(etiqueta_color, FILL_PRESTAMO_LILA)
         elif estado in ("pendiente", "instalado"):
-            row_fill = _fill_desde_hex(etiqueta_color, FILL_SALIDAS_NUEVO)
-        elif etiqueta_color:
-            row_fill = _fill_desde_hex(etiqueta_color, FILL_BODEGA_CYAN)
+            color_txt, fill = "Verde", _fill_desde_hex(etiqueta_color, FILL_SALIDAS_NUEVO)
+        elif (etiqueta_color or "").upper() == "#E0F7FA":
+            color_txt, fill = "Cyan", FILL_BODEGA_CYAN
         else:
-            row_fill = FILL_NONE
+            color_txt, fill = "Blanco", FILL_NONE
 
-        for col_idx in range(1, 16):
-            cell = ws.cell(idx, col_idx)
+        valores = [
+            fila_excel, None, f_orden, f_cod, f_desc, f_cant or 1, f_eq, f_sn,
+            f_conc or f"GSBCOM-{f_sn or 'N/A'}-SN{f_eq or 'N/A'}", f_ofic, f_tec, None, f_obs, f_ord_desp,
+            f_ofic_inst, None, _ESTADO_TEXTO.get(estado, "Bodega"), color_txt,
+        ]
+        for col_idx, v in enumerate(valores, start=1):
+            cell = ws.cell(idx, col_idx, v)
             cell.font = FONT_ARIAL_NARROW
-            if col_idx <= 11:
-                cell.fill = row_fill
-            else:
-                cell.fill = FILL_NONE
+            if col_idx in _COLS_TEXTO:
+                cell.number_format = "@"
+            if fill is not FILL_NONE:
+                cell.fill = fill
+        _formatear_celda_fecha(ws.cell(idx, 2), f_fecha)
+        _formatear_celda_fecha(ws.cell(idx, 12), f_desp)
+        _formatear_celda_fecha(ws.cell(idx, 16), f_fecha_inst)
+        for c in (2, 12, 16):
+            ws.cell(idx, c).number_format = "dd/mm/yyyy"
 
-
-def _escribir_hojas_clasicas_comware(wb: openpyxl.Workbook, registros: List[Any]) -> None:
-    """Compatibilidad con plantilla clásica de múltiples hojas antes de la primera carga única."""
-    filas_general = [r for r in registros if r[0] == "stock"]
-    filas_salidas = [r for r in registros if r[0] in ("pendiente", "instalado", "prestamo")]
-
-    if "INVENTARIO GENERAL" in wb.sheetnames:
-        ws_gen = wb["INVENTARIO GENERAL"]
-        if ws_gen.max_row > 1:
-            ws_gen.delete_rows(2, ws_gen.max_row - 1)
-
-        for idx, row in enumerate(filas_general, start=2):
-            (_, _, _, f_fecha, f_orden, f_cod, f_desc, f_cant, f_eq, f_sn, _, f_ofic, f_tec, f_desp, *_) = row
-            _formatear_celda_fecha(ws_gen.cell(idx, 1), f_fecha)
-            ws_gen.cell(idx, 2, f_orden or "")
-            ws_gen.cell(idx, 3, f_cod or "N/A")
-            ws_gen.cell(idx, 4, f_desc or "")
-            ws_gen.cell(idx, 5, f_cant or 1)
-            ws_gen.cell(idx, 6, f_eq or "N/A")
-            ws_gen.cell(idx, 7, f_sn or "N/A")
-            ws_gen.cell(idx, 8, f'=CONCATENATE("GSBCOM","-",G{idx},"-","SN",F{idx})')
-            ws_gen.cell(idx, 9, f_ofic or "")
-            ws_gen.cell(idx, 10, f_tec or "")
-            _formatear_celda_fecha(ws_gen.cell(idx, 11), f_desp)
-            for col_idx in range(1, 12):
-                ws_gen.cell(idx, col_idx).font = FONT_ARIAL_NARROW
-
-    salidas_sheet_name = next((s for s in wb.sheetnames if _normalizar_hoja(s) == "SALIDAS"), None)
-    if salidas_sheet_name:
-        ws_sal = wb[salidas_sheet_name]
-        if ws_sal.max_row > 1:
-            ws_sal.delete_rows(2, ws_sal.max_row - 1)
-
-        fila_actual = 2
-        for row in filas_salidas:
-            (
-                estado, _, etiqueta_color, f_fecha_c, f_fact, f_cod, f_desc, f_cant,
-                f_eq, f_sn, _, f_ofic, f_tec, f_desp, f_obs, f_num_orden, f_ofic_inst, f_fecha_inst
-            ) = row
-            _formatear_celda_fecha(ws_sal.cell(fila_actual, 1), f_fecha_c)
-            ws_sal.cell(fila_actual, 2, f_fact or "")
-            ws_sal.cell(fila_actual, 3, f_cod or "N/A")
-            ws_sal.cell(fila_actual, 4, f_desc or "")
-            ws_sal.cell(fila_actual, 5, f_cant or 1)
-            ws_sal.cell(fila_actual, 6, f_eq or "N/A")
-            ws_sal.cell(fila_actual, 7, f_sn or "N/A")
-            ws_sal.cell(fila_actual, 8, f'=CONCATENATE("GSBCOM","-",G{fila_actual},"-","SN",F{fila_actual})')
-            ws_sal.cell(fila_actual, 9, f_ofic or "")
-            ws_sal.cell(fila_actual, 10, f_tec or "")
-            _formatear_celda_fecha(ws_sal.cell(fila_actual, 11), f_desp)
-            ws_sal.cell(fila_actual, 12, f_obs or "UT-GBSCOM")
-            ws_sal.cell(fila_actual, 13, f_num_orden or "")
-            ws_sal.cell(fila_actual, 14, f_ofic_inst or "")
-            _formatear_celda_fecha(ws_sal.cell(fila_actual, 15), f_fecha_inst)
-
-            fill_use = FILL_PRESTAMO_LILA if estado == "prestamo" else FILL_SALIDAS_VERDE
-            for col_idx in range(1, 16):
-                cell = ws_sal.cell(fila_actual, col_idx)
-                cell.font = FONT_ARIAL_NARROW
-                cell.fill = fill_use if col_idx <= 11 else FILL_BLANCO
-            fila_actual += 1
-
-        fila_actual += 1
-        for correo in CORREOS_COMWARE:
-            c = ws_sal.cell(fila_actual, 4, correo)
-            c.font = FONT_ARIAL_NARROW
-            fila_actual += 1
-
-
-def _crear_workbook_single_desde_cero() -> openpyxl.Workbook:
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "BASE DE DATOS PARA INVENTARIO F"
-    headers = [
-        "FECHA", "DOCUMENTO", "CODIGO DE \nBARRAS", "DESCRIPCIÓN", "CANTIDAD ",
-        "ID. EQUIPO", "SERIALES GSB", "CONCATENADO", "OFICINA", "TECNICO",
-        "FECHA DE SALIDA", "OBSERVACION", "NUMERO DE ORDEN",
-        "OFICINA INSTALADA", "FECHA DE INSTALACION",
-    ]
-    for col_idx, h in enumerate(headers, start=1):
-        c = ws.cell(1, col_idx, h)
-        c.font = Font(name="Arial Narrow", size=11, bold=True)
+    ultima = max(2, len(registros) + 1)
+    tabla = Table(displayName="Inventario", ref=f"A1:{openpyxl.utils.get_column_letter(len(COLUMNAS_FORMATO_PRINCIPAL))}{ultima}")
+    tabla.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=False)
+    ws.add_table(tabla)
+    ws.freeze_panes = "A2"
     return wb
 
 
@@ -487,35 +411,17 @@ def _ejecutar_generacion_comware(planilla_id: int, tipo_movimiento: str) -> Dict
             text(
                 "SELECT estado, hoja, etiqueta_color, fecha, numero_orden, codigo_barras, "
                 "descripcion, cantidad, id_equipo, serial, concatenado, oficina, tecnico, "
-                "fecha_despacho, observacion, numero_orden_despacho, oficina_instalada, fecha_instalacion "
+                "fecha_despacho, observacion, numero_orden_despacho, oficina_instalada, fecha_instalacion, "
+                "CASE WHEN (datos_extra->>'fila_excel') ~ '^\\d+$' THEN (datos_extra->>'fila_excel')::int END, "
+                "datos_extra->'marcas' "
                 "FROM inventario_registros "
                 "WHERE planilla_id = :pid AND anulado_en IS NULL "
-                "ORDER BY id ASC"
+                "ORDER BY 19 NULLS LAST, id ASC"
             ),
             {"pid": planilla_id},
         ).fetchall()
 
-        base_path = None
-        if os.path.exists(ruta_vivo):
-            base_path = ruta_vivo
-        elif planilla_id == PLANILLA_COMWARE_ID and os.path.exists(PLANTILLA_COMWARE_PATH):
-            base_path = PLANTILLA_COMWARE_PATH
-
-        usa_single_sheet = any(_normalizar_hoja(r[1]) in HOJAS_SINGLE_COMWARE for r in registros)
-        if base_path:
-            wb = openpyxl.load_workbook(base_path, data_only=False)
-            single_name = next((s for s in wb.sheetnames if _normalizar_hoja(s) in HOJAS_SINGLE_COMWARE), None)
-            if single_name:
-                _escribir_hoja_unica_comware(wb, single_name, registros)
-            elif usa_single_sheet:
-                wb.close()
-                wb = _crear_workbook_single_desde_cero()
-                _escribir_hoja_unica_comware(wb, "BASE DE DATOS PARA INVENTARIO F", registros)
-            else:
-                _escribir_hojas_clasicas_comware(wb, registros)
-        else:
-            wb = _crear_workbook_single_desde_cero()
-            _escribir_hoja_unica_comware(wb, "BASE DE DATOS PARA INVENTARIO F", registros)
+        wb = _crear_workbook_formato_principal(registros)
 
         pid = os.getpid()
         tid = threading.get_ident()

@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import List, Optional
 
 from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -32,6 +33,9 @@ class InventarioPlanilla(Base):
     color_hex: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     excel_sync: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", default=False)
     activa: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true", default=True)
+    # Estructura esperada del Excel (hojas, columnas en orden, colores aceptados).
+    # Editable en la BD para aceptar un color nuevo sin tocar código.
+    config_excel: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
     creado_por_id: Mapped[Optional[int]] = mapped_column(
         Integer, ForeignKey("usuarios.id", ondelete="SET NULL"), nullable=True
     )

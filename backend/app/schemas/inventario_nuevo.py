@@ -44,6 +44,10 @@ class ExcelHojaInfo(BaseModel):
 class ExcelContenidoResponse(BaseModel):
     existe: bool
     archivo: str
+    # Planillas de la app: fecha de la última carga (dd/mm/aaaa hh:mm, Bogotá) y
+    # filtros rápidos por ESTADO con su conteo
+    archivo_fecha_carga: Optional[str] = None
+    filtros_estado: List[Dict[str, Any]] = []
     hojas: List[str]
     hojas_meta: Dict[str, Any] = {}
     hoja_activa: Optional[str] = None

@@ -1,12 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   aplicarExcelPlanilla,
+  consultarEstadoCargaExcel,
   previsualizarExcelPlanilla,
 } from '../../services/inventario';
-import { formatApiError } from '../../utils/formatError';
+import { formatApiError, motivoErrorApi } from '../../utils/formatError';
 import './ModalSubirExcel.css';
 
 const MAX_MB = 20;
+const INTERVALO_ESTADO_MS = 3000;
+const MAX_FALLOS_CONSULTA = 4;
+
+function motivoError(err, fallback) {
+  return motivoErrorApi(err, fallback, 'El servidor');
+}
 
 export default function ModalSubirExcel({
   planillaId,
@@ -28,6 +35,17 @@ export default function ModalSubirExcel({
 
   const inputRef = useRef(null);
   const backdropRef = useRef(null);
+  // Sondeo del estado de la carga: solo mientras el modal está abierto y la carga en curso
+  const sondeoRef = useRef(null);
+  const montadoRef = useRef(true);
+
+  useEffect(() => {
+    montadoRef.current = true;
+    return () => {
+      montadoRef.current = false;
+      clearTimeout(sondeoRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     const onKey = (e) => {
@@ -59,10 +77,47 @@ export default function ModalSubirExcel({
       setTabAdv('');
       setVerMovsApp(false);
     } catch (err) {
-      setError(formatApiError(err, 'No se pudo procesar el archivo Excel.'));
+      setError(motivoError(err, 'No se pudo procesar el archivo Excel.'));
     } finally {
       setCargando(false);
     }
+  };
+
+  const fallarCarga = (mensaje) => {
+    clearTimeout(sondeoRef.current);
+    if (!montadoRef.current) return;
+    setPaso(2);
+    setCargando(false);
+    setError(mensaje);
+  };
+
+  const consultarEstado = (token, fallos = 0) => {
+    sondeoRef.current = setTimeout(async () => {
+      if (!montadoRef.current) return;
+      try {
+        const est = await consultarEstadoCargaExcel(planillaId, token);
+        if (!montadoRef.current) return;
+        if (est.estado === 'aplicada') {
+          setCargando(false);
+          onSuccess(est);
+        } else if (est.estado === 'error') {
+          fallarCarga(est.mensaje || 'No se pudo aplicar la carga del Excel.');
+        } else {
+          consultarEstado(token, 0);
+        }
+      } catch (err) {
+        if (!montadoRef.current) return;
+        if (err?.response?.data?.detail || fallos + 1 >= MAX_FALLOS_CONSULTA) {
+          fallarCarga(
+            err?.response?.data?.detail
+              ? formatApiError(err)
+              : 'Se perdió la conexión mientras se aplicaba la carga. Actualiza la planilla en unos minutos para ver si quedó aplicada.',
+          );
+        } else {
+          consultarEstado(token, fallos + 1);
+        }
+      }
+    }, INTERVALO_ESTADO_MS);
   };
 
   const handleConfirmar = async () => {
@@ -71,13 +126,10 @@ export default function ModalSubirExcel({
     setCargando(true);
     setPaso(3);
     try {
-      const resp = await aplicarExcelPlanilla(planillaId, preview.token);
-      onSuccess(resp.resumen, resp.mensaje);
+      await aplicarExcelPlanilla(planillaId, preview.token);
+      consultarEstado(preview.token);
     } catch (err) {
-      setPaso(2);
-      setError(formatApiError(err, 'No se pudo aplicar la carga del Excel.'));
-    } finally {
-      setCargando(false);
+      fallarCarga(motivoError(err, 'No se pudo aplicar la carga del Excel.'));
     }
   };
 
@@ -141,8 +193,10 @@ export default function ModalSubirExcel({
       (preview.advertencias.sin_serial_gsb_total || 0) +
       (preview.advertencias.salidas_sin_despacho_total || 0) +
       (preview.advertencias.fechas_invalidas_total || 0) +
-      (preview.advertencias.sin_descripcion_total || 0)
+      (preview.advertencias.sin_descripcion_total || 0) +
+      (preview.advertencias.colores_no_reconocidos_total || 0)
     : 0;
+  const totalColores = preview?.advertencias?.colores_no_reconocidos_total || 0;
 
   return (
     <div
@@ -160,7 +214,7 @@ export default function ModalSubirExcel({
           <div>
             <h2 className="mod-xls-titulo">Subir Excel actualizado</h2>
             <p className="mod-xls-subtitulo">
-              Planilla: <strong>{planillaNombre}</strong> · Reemplazo controlado con respaldo automático
+              Planilla: <strong>{planillaNombre}</strong> · Reemplazo completo del inventario
             </p>
           </div>
           <button type="button" className="mod-xls-close" onClick={onClose} disabled={cargando}>
@@ -195,7 +249,7 @@ export default function ModalSubirExcel({
               <div className="mod-xls-spinner" />
               <span>
                 {paso === 3
-                  ? 'Guardando respaldo y aplicando nuevo inventario en la base de datos...'
+                  ? 'Aplicando… reemplazando el inventario en la base de datos.'
                   : 'Validando estructura, colores y calculando diferencias...'}
               </span>
             </div>
@@ -408,6 +462,16 @@ export default function ModalSubirExcel({
                   >
                     Sin descripción: {preview.advertencias?.sin_descripcion_total || 0}
                   </button>
+                  {totalColores > 0 ? (
+                    <button
+                      type="button"
+                      className={`mod-xls-pill mod-xls-pill--red ${tabAdv === 'colores_no_reconocidos' ? 'mod-xls-pill--activo' : ''}`}
+                      onClick={() => setTabAdv((t) => (t === 'colores_no_reconocidos' ? '' : 'colores_no_reconocidos'))}
+                      title="Se cargan como bodega con la marca sin_color y cuentan en E12"
+                    >
+                      {totalColores} fila{totalColores === 1 ? '' : 's'} con color no reconocido
+                    </button>
+                  ) : null}
                 </div>
                 {renderDetalleAdv()}
               </div>
@@ -443,7 +507,7 @@ export default function ModalSubirExcel({
           ) : (
             <>
               <span style={{ fontSize: 12, color: '#64748b' }}>
-                Se creará un respaldo automático previo a cualquier cambio.
+                El inventario actual de la planilla se reemplaza por el contenido del archivo.
               </span>
               <button type="button" className="mod-xls-btn" onClick={onClose} disabled={cargando}>
                 Cerrar

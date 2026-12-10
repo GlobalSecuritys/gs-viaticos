@@ -152,17 +152,32 @@ class InventarioPrevisualizacionExcel(Base):
         DateTime(timezone=False), nullable=False, index=True
     )
     nombre_archivo: Mapped[str] = mapped_column(String(255), nullable=False)
-    ruta_archivo_tmp: Mapped[str] = mapped_column(String(500), nullable=False)
+    # Solo se usa en planillas con fuente='excel' (el archivo ES la fuente de datos).
+    # En planillas app-managed (Comware) el Excel subido no se guarda en disco.
+    ruta_archivo_tmp: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     resumen: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    diff: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    advertencias: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    movimientos_app: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    filas_parseadas: Mapped[list] = mapped_column(JSONB, nullable=False)
+    # Columnas pesadas (filas_parseadas ~5 MB para ~10.000 filas): diferidas para que
+    # validar el token o consultar el estado no las descarguen; solo se leen al aplicar.
+    diff: Mapped[dict] = mapped_column(JSONB, nullable=False, deferred=True)
+    advertencias: Mapped[dict] = mapped_column(JSONB, nullable=False, deferred=True)
+    movimientos_app: Mapped[dict] = mapped_column(JSONB, nullable=False, deferred=True)
+    filas_parseadas: Mapped[list] = mapped_column(JSONB, nullable=False, deferred=True)
     usado: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", default=False)
+    # Estado de la aplicación en segundo plano: NULL | aplicando | aplicada | error
+    estado_aplicacion: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    aplicacion_iniciada_en: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=False), nullable=True
+    )
+    mensaje_aplicacion: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    resultado_aplicacion: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
 
 
 class InventarioCargaExcel(Base):
-    """Historial inmutable de cargas de Excel por planilla con respaldo automático (últimas 10)."""
+    """Registro liviano de cada carga de Excel: quién, cuándo, qué archivo y contadores.
+
+    No guarda respaldo de registros ni copia del archivo: el administrador conserva
+    el Excel descargado como respaldo.
+    """
 
     __tablename__ = "inventario_cargas_excel"
 
@@ -181,23 +196,15 @@ class InventarioCargaExcel(Base):
         DateTime(timezone=False), nullable=False, server_default=func.now(), index=True
     )
     nombre_archivo: Mapped[str] = mapped_column(String(255), nullable=False)
-    ruta_archivo_original: Mapped[str] = mapped_column(String(500), nullable=False)
-    ruta_respaldo_excel: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
-    respaldo_registros: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)
+    # Solo contadores: nuevos, eliminados, cambios_estado, cambios_datos, sin_cambios
     resumen_diff: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
-    advertencias: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
     total_equipos: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
     bodega: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
     salidas: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
     pendientes: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
     instaladas: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
     prestamos: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    duracion_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     estado: Mapped[str] = mapped_column(
         String(20), nullable=False, server_default="aplicada", default="aplicada"
-    )  # aplicada | revertida
-    revertida_por_id: Mapped[Optional[int]] = mapped_column(
-        Integer, ForeignKey("usuarios.id", ondelete="SET NULL"), nullable=True
-    )
-    revertida_en: Mapped[Optional[datetime]] = mapped_column(
-        DateTime(timezone=False), nullable=True
     )

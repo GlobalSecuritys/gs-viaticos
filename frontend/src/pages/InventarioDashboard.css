@@ -572,3 +572,84 @@
     padding: 14px 12px 32px;
   }
 }
+
+/* Bloque que el backend no pudo calcular (el resto del dashboard se muestra) */
+.idb-empty--error {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #991b1b;
+}
+
+.idb-nota {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: #92400e;
+}
+
+/* ── Errores del inventario ── */
+.idb-errores {
+  margin-top: 18px;
+}
+.idb-errores-planilla {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.idb-color-sphere--sm {
+  width: 12px;
+  height: 12px;
+}
+.idb-errores-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 6px 0 14px;
+}
+.idb-grav-card {
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border: 1px solid transparent;
+}
+.idb-grav-card strong {
+  font-size: 1.6rem;
+  line-height: 1.1;
+}
+.idb-grav-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.idb-grav-card--alta { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+.idb-grav-card--media { background: #fffbeb; border-color: #fde68a; color: #92400e; }
+.idb-grav-card--baja { background: #f0f9ff; border-color: #bae6fd; color: #075985; }
+.idb-grav-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+.idb-grav-badge--alta { background: #fee2e2; color: #991b1b; }
+.idb-grav-badge--media { background: #fef3c7; color: #92400e; }
+.idb-grav-badge--baja { background: #e0f2fe; color: #075985; }
+.idb-num { text-align: right; white-space: nowrap; }
+.idb-ok { color: #15803d; font-weight: 600; }
+.idb-tr-ok td { background: #f0fdf4; }
+.idb-tr-abierta td { background: #f8fafc; font-weight: 600; }
+.idb-tr-detalle > td { background: #f8fafc; padding: 10px 12px 14px; }
+.idb-errores-filas { max-height: 420px; overflow: auto; }
+.idb-errores-pie {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 8px;
+}
+.idb-variantes { margin: 4px 0 10px; padding-left: 18px; font-size: 0.85rem; }
+.idb-btn-link { background: none; border: 0; cursor: pointer; padding: 0; }
+@media (max-width: 720px) {
+  .idb-errores-cards { grid-template-columns: 1fr; }
+}

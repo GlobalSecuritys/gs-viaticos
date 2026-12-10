@@ -219,7 +219,7 @@ export async function obtenerMovimientos(planillaId, { page = 1, page_size = 50 
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Excel bajo demanda, Carga Masiva / Reversión y Dashboard por Planilla
+// Excel bajo demanda, Carga Masiva y Dashboard por Planilla
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** Descarga el Excel actualizado (vivo o maestro) como archivo .xlsx. */
@@ -248,25 +248,39 @@ export async function previsualizarExcelPlanilla(planillaId, file) {
   formData.append('file', file);
   const res = await api.post(`/inventario/planillas/${planillaId}/excel/previsualizar`, formData, {
     headers: { 'Content-Type': 'multipart/form-data' },
+    // Sube el archivo, lo analiza completo (colores incluidos) y guarda ~10.000 filas:
+    // con el timeout general de 30 s el navegador abandonaba aunque el servidor terminara.
+    timeout: 180000,
   });
   return res.data;
 }
 
-/** Paso 3: confirma y aplica la vista previa por token. */
+/**
+ * Paso 3: confirma la vista previa por token. El backend responde de inmediato
+ * con { estado: 'aplicando' } y aplica el reemplazo en segundo plano.
+ */
 export async function aplicarExcelPlanilla(planillaId, token) {
   const res = await api.post(`/inventario/planillas/${planillaId}/excel/aplicar`, { token });
   return res.data;
 }
 
-/** Revierte la última carga de Excel aplicada en la planilla. */
-export async function revertirUltimaCargaExcel(planillaId) {
-  const res = await api.post(`/inventario/planillas/${planillaId}/excel/revertir`);
+/** Estado de una carga en curso: { estado: 'aplicando' | 'aplicada' | 'error', mensaje, resumen, duracion_ms }. */
+export async function consultarEstadoCargaExcel(planillaId, token) {
+  const res = await api.get(
+    `/inventario/planillas/${planillaId}/excel/aplicar/${encodeURIComponent(token)}/estado`,
+  );
   return res.data;
 }
 
 /** Lista las cargas recientes de Excel de la planilla. */
 export async function listarCargasExcel(planillaId) {
   const res = await api.get(`/inventario/planillas/${planillaId}/excel/cargas`);
+  return res.data;
+}
+
+/** Nombre y color de la planilla (encabezado del dashboard), sin cálculos. */
+export async function obtenerInfoPlanilla(planillaId) {
+  const res = await api.get(`/inventario/planillas/${planillaId}/info`);
   return res.data;
 }
 
@@ -280,6 +294,67 @@ export async function obtenerDashboardPlanilla(planillaId, filtros = {}) {
   if (filtros.oficina) params.oficina = filtros.oficina;
   if (filtros.forzar) params.forzar = true;
 
-  const res = await api.get(`/inventario/planillas/${planillaId}/dashboard`, { params });
+  // Las planillas basadas en archivo leen su Excel en cada cálculo: margen sobre los 30 s generales
+  const res = await api.get(`/inventario/planillas/${planillaId}/dashboard`, { params, timeout: 90000 });
   return res.data;
+}
+
+function paramsFiltrosDashboard(filtros = {}) {
+  const params = {};
+  ['desde', 'hasta', 'producto', 'tecnico', 'oficina'].forEach((k) => {
+    if (filtros[k]) params[k] = filtros[k];
+  });
+  return params;
+}
+
+/** Errores del inventario (E01–E15): totales por gravedad y tabla. */
+export async function obtenerErroresPlanilla(planillaId, filtros = {}, { forzar = false } = {}) {
+  const params = paramsFiltrosDashboard(filtros);
+  if (forzar) params.forzar = true;
+  const res = await api.get(`/inventario/planillas/${planillaId}/errores`, { params, timeout: 90000 });
+  return res.data;
+}
+
+/** Filas de un error (paginadas). */
+export async function obtenerFilasError(planillaId, codigo, filtros = {}, { offset = 0, limit = 200 } = {}) {
+  const params = { ...paramsFiltrosDashboard(filtros), offset, limit };
+  const res = await api.get(`/inventario/planillas/${planillaId}/errores/${codigo}`, { params, timeout: 90000 });
+  return res.data;
+}
+
+/**
+ * Descarga el informe único en PDF (dashboard + errores) con los filtros activos.
+ * Se genera en el momento de descargar.
+ */
+export async function descargarInformePdf(planillaId, filtros = {}) {
+  try {
+    const res = await api.get(`/inventario/planillas/${planillaId}/informe.pdf`, {
+      params: paramsFiltrosDashboard(filtros),
+      responseType: 'blob',
+      timeout: 180000,
+    });
+    const disp = res.headers?.['content-disposition'] || '';
+    const m = disp.match(/filename="?([^";]+)"?/i);
+    const nombre = m ? m[1] : 'Informe.pdf';
+    const url = URL.createObjectURL(res.data);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = nombre;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    return nombre;
+  } catch (err) {
+    // Con responseType blob el detalle del error llega como Blob: se convierte a JSON
+    const data = err?.response?.data;
+    if (data instanceof Blob) {
+      try {
+        err.response.data = JSON.parse(await data.text());
+      } catch {
+        /* se deja tal cual */
+      }
+    }
+    throw err;
+  }
 }
