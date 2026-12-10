@@ -19,6 +19,7 @@ from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 
 from app.models.inventario_registros import InventarioHistorialMovimiento, InventarioRegistro
+from app.services.inventario_locks import advisory_lock_planilla
 from app.schemas.inventario_comware import (
     EntradaCreate,
     InstalacionCreate,
@@ -40,9 +41,9 @@ def _normalizar_texto(s: str) -> str:
 
 
 def _generar_concatenado(serial: Optional[str], id_equipo: Optional[str]) -> Optional[str]:
-    """Fórmula del Excel: GSB<serial>-SN<id_equipo>."""
+    """Fórmula del Excel nuevo: GSBCOM-<serial>-SN<id_equipo>."""
     if serial:
-        return f"GSB{serial}-SN{id_equipo or ''}"
+        return f"GSBCOM-{serial}-SN{id_equipo or ''}"
     return None
 
 
@@ -69,6 +70,7 @@ def calcular_resumen_app(db: Session, planilla_id: int) -> ResumenPlanillaApp:
     bodega = conteos.get("stock", 0)
     pendientes = conteos.get("pendiente", 0)
     instaladas = conteos.get("instalado", 0)
+    prestamos = conteos.get("prestamo", 0)
     salidas_totales = pendientes + instaladas
     total_registros = sum(conteos.values())
 
@@ -87,6 +89,7 @@ def calcular_resumen_app(db: Session, planilla_id: int) -> ResumenPlanillaApp:
         salidas_totales=salidas_totales,
         pendientes=pendientes,
         instaladas=instaladas,
+        prestamos=prestamos,
         total_registros=total_registros,
         ultimo_movimiento=ultimo_movimiento,
     )
@@ -154,6 +157,7 @@ def registrar_entrada(
     Con serial: 1 fila por serial. Sin serial: N filas con cantidad=1.
     Retorna (registros_creados, resumen_actualizado).
     """
+    advisory_lock_planilla(db, planilla_id)
     fecha = datos.fecha or _hoy()
     creados: List[InventarioRegistro] = []
     detalle_items_log: List[Dict] = []
@@ -274,6 +278,7 @@ def registrar_salida(
     Con serial: busca por serial exacto (+ SELECT FOR UPDATE).
     Sin serial: FIFO (fecha ASC), toma las más antiguas primero.
     """
+    advisory_lock_planilla(db, planilla_id)
     fecha_despacho = datos.fecha_despacho or _hoy()
     tecnico = _normalizar_texto(datos.tecnico)
     oficina = _normalizar_texto(datos.oficina)
@@ -405,6 +410,7 @@ def registrar_instalacion(
     usuario_id: int,
 ) -> Tuple[List[InventarioRegistro], ResumenPlanillaApp]:
     """Marca varias salidas pendientes como instaladas."""
+    advisory_lock_planilla(db, planilla_id)
     fecha_inst = datos.fecha_instalacion or _hoy()
     oficina_instalada = datos.oficina_instalada.strip()
     actualizados: List[InventarioRegistro] = []
@@ -457,6 +463,7 @@ def devolver_a_bodega(
     usuario_id: int,
 ) -> Tuple[InventarioRegistro, ResumenPlanillaApp]:
     """Revierte una salida pendiente a stock."""
+    advisory_lock_planilla(db, planilla_id)
     reg = db.get(InventarioRegistro, registro_id)
     if not reg or reg.planilla_id != planilla_id:
         raise HTTPException(status_code=404, detail=f"Registro {registro_id} no encontrado.")
@@ -506,6 +513,7 @@ def anular_entrada(
     usuario_id: int,
 ) -> Tuple[InventarioRegistro, ResumenPlanillaApp]:
     """Anula una entrada que todavía está en stock (soft-delete)."""
+    advisory_lock_planilla(db, planilla_id)
     reg = db.get(InventarioRegistro, registro_id)
     if not reg or reg.planilla_id != planilla_id:
         raise HTTPException(status_code=404, detail=f"Registro {registro_id} no encontrado.")

@@ -18,6 +18,13 @@ from app.models.talento_humano import (
 )
 from app.models.calidad_procesos import ProcesoCalidad, ProcesoCalidadResponsable, ProcesoCalidadDocumento
 from app.models.bitacora_backup import BitacoraBackup
+from app.models.inventario import InventarioPlanilla, InventarioItem, InventarioMovimiento
+from app.models.inventario_registros import (
+    InventarioRegistro,
+    InventarioHistorialMovimiento,
+    InventarioPrevisualizacionExcel,
+    InventarioCargaExcel,
+)
 
 __all__ = [
     "Base",
@@ -40,4 +47,11 @@ __all__ = [
     "ProcesoCalidadResponsable",
     "ProcesoCalidadDocumento",
     "BitacoraBackup",
+    "InventarioPlanilla",
+    "InventarioItem",
+    "InventarioMovimiento",
+    "InventarioRegistro",
+    "InventarioHistorialMovimiento",
+    "InventarioPrevisualizacionExcel",
+    "InventarioCargaExcel",
 ]

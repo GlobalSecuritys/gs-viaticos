@@ -79,6 +79,7 @@ class InventarioRegistro(Base):
     fecha_instalacion: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
 
     # ── Extra (columnas futuras del Excel sin campo propio) ───────────────────
+    etiqueta_color: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     datos_extra: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
 
     # ── Auditoría ─────────────────────────────────────────────────────────────
@@ -127,3 +128,76 @@ class InventarioHistorialMovimiento(Base):
     datos_despacho: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
     motivo: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     resumen_texto: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
+class InventarioPrevisualizacionExcel(Base):
+    """Token de previsualización de carga Excel almacenado en BD con TTL de 15 minutos."""
+
+    __tablename__ = "inventario_previsualizaciones_excel"
+
+    token: Mapped[str] = mapped_column(String(64), primary_key=True)
+    planilla_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("inventario_planillas.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    usuario_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("usuarios.id", ondelete="SET NULL"), nullable=True
+    )
+    creado_en: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), nullable=False, server_default=func.now()
+    )
+    expira_en: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), nullable=False, index=True
+    )
+    nombre_archivo: Mapped[str] = mapped_column(String(255), nullable=False)
+    ruta_archivo_tmp: Mapped[str] = mapped_column(String(500), nullable=False)
+    resumen: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    diff: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    advertencias: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    movimientos_app: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    filas_parseadas: Mapped[list] = mapped_column(JSONB, nullable=False)
+    usado: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", default=False)
+
+
+class InventarioCargaExcel(Base):
+    """Historial inmutable de cargas de Excel por planilla con respaldo automático (últimas 10)."""
+
+    __tablename__ = "inventario_cargas_excel"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    planilla_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("inventario_planillas.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    usuario_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("usuarios.id", ondelete="SET NULL"), nullable=True
+    )
+    usuario_nombre: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    fecha: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), nullable=False, server_default=func.now(), index=True
+    )
+    nombre_archivo: Mapped[str] = mapped_column(String(255), nullable=False)
+    ruta_archivo_original: Mapped[str] = mapped_column(String(500), nullable=False)
+    ruta_respaldo_excel: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    respaldo_registros: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)
+    resumen_diff: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    advertencias: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    total_equipos: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    bodega: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    salidas: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    pendientes: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    instaladas: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    prestamos: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    estado: Mapped[str] = mapped_column(
+        String(20), nullable=False, server_default="aplicada", default="aplicada"
+    )  # aplicada | revertida
+    revertida_por_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("usuarios.id", ondelete="SET NULL"), nullable=True
+    )
+    revertida_en: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=False), nullable=True
+    )

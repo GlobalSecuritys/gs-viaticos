@@ -170,6 +170,29 @@
   color: #0f172a;
 }
 
+.gsb-drawer-btn-dashboard {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--menu-color, #2563eb) 35%, transparent);
+  background: color-mix(in srgb, var(--menu-color, #2563eb) 10%, #ffffff);
+  color: var(--menu-color, #1e40af);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.gsb-drawer-btn-dashboard:hover {
+  background: var(--menu-color, #2563eb);
+  color: #ffffff;
+  border-color: var(--menu-color, #2563eb);
+}
+
 .gsb-drawer-btn-close:hover {
   background: #fee2e2;
   color: #dc2626;

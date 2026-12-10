@@ -114,6 +114,7 @@ class ResumenPlanillaApp(BaseModel):
     salidas_totales: int
     pendientes: int
     instaladas: int
+    prestamos: int = 0
     total_registros: int
     ultimo_movimiento: Optional[str] = None  # ISO datetime del último mov.
 
@@ -139,6 +140,7 @@ class RegistroResponse(BaseModel):
     numero_orden_despacho: Optional[str]
     oficina_instalada: Optional[str]
     fecha_instalacion: Optional[date]
+    etiqueta_color: Optional[str] = None
     creado_en: datetime
     actualizado_en: datetime
 

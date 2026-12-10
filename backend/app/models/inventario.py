@@ -28,6 +28,9 @@ class InventarioPlanilla(Base):
     nombre: Mapped[str] = mapped_column(String(100), nullable=False, unique=True)
     descripcion: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     orden: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1", default=1)
+    fuente: Mapped[str] = mapped_column(String(20), nullable=False, server_default="excel", default="excel")
+    color_hex: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    excel_sync: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", default=False)
     activa: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true", default=True)
     creado_por_id: Mapped[Optional[int]] = mapped_column(
         Integer, ForeignKey("usuarios.id", ondelete="SET NULL"), nullable=True

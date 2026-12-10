@@ -45,6 +45,9 @@ class PlanillaResponse(BaseModel):
     nombre: str
     descripcion: Optional[str] = None
     orden: int = 1
+    fuente: str = "excel"
+    color_hex: Optional[str] = None
+    excel_sync: bool = False
     activa: bool
     creado_en: datetime
     total_items: int = 0

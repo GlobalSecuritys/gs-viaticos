@@ -1,4 +1,5 @@
-import React, { useEffect, useState, useCallback, useMemo } from 'react';
+import { useEffect, useState, useCallback, useMemo } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { obtenerResumenMenu } from '../../services/inventario';
 import { formatApiError } from '../../utils/formatError';
 import './MenuLateralInventario.css';
@@ -19,6 +20,7 @@ export default function MenuLateralInventario({
   onSeleccionarHoja,
   refreshTrigger = 0,
 }) {
+  const navigate = useNavigate();
   const [abierto, setAbierto] = useState(false);
   const [cargando, setCargando] = useState(false);
   const [error, setError] = useState('');
@@ -46,7 +48,9 @@ export default function MenuLateralInventario({
 
   useEffect(() => {
     if (abierto) {
-      cargarResumen();
+      cargarResumen(refreshTrigger > 0);
+    } else {
+      setDatos(null);
     }
   }, [abierto, cargarResumen, refreshTrigger]);
 
@@ -140,6 +144,20 @@ export default function MenuLateralInventario({
     return lista.filter((c) => c.orden?.toLowerCase().includes(q) || c.fecha?.toLowerCase().includes(q));
   }, [tarjetas.compras?.items, busquedaDetalle]);
 
+  const prestamosFiltrados = useMemo(() => {
+    const lista = tarjetas.prestamos?.items || [];
+    if (!busquedaDetalle.trim()) return lista;
+    const q = busquedaDetalle.toLowerCase();
+    return lista.filter(
+      (p) =>
+        p.descripcion?.toLowerCase().includes(q) ||
+        p.serial?.toLowerCase().includes(q) ||
+        p.oficina?.toLowerCase().includes(q) ||
+        p.tecnico?.toLowerCase().includes(q) ||
+        p.observacion?.toLowerCase().includes(q)
+    );
+  }, [tarjetas.prestamos?.items, busquedaDetalle]);
+
   return (
     <>
       {/* ── Botón Fijo en el borde lateral derecho ── */}
@@ -193,6 +211,7 @@ export default function MenuLateralInventario({
               {seccionActiva === 'cantidad_total' && '📦 Cantidad Total'}
               {seccionActiva === 'salidas' && '📤 Salidas y Despachos'}
               {seccionActiva === 'equipos_tecnicos' && '👷 Equipos en Técnicos'}
+              {seccionActiva === 'prestamos' && '📋 Préstamos'}
               {seccionActiva === 'compras' && '🛒 Compras Recibidas'}
               {!seccionActiva && `Menú · ${planillaNombre}`}
             </h2>
@@ -204,6 +223,20 @@ export default function MenuLateralInventario({
           </div>
 
           <div className="gsb-drawer-header-actions">
+            {planillaId && (
+              <button
+                type="button"
+                className="gsb-drawer-btn-dashboard"
+                style={{ '--menu-color': color }}
+                onClick={() => {
+                  cerrarDrawer();
+                  navigate(`/inventario/planillas/${planillaId}/dashboard`);
+                }}
+                title="Abrir Dashboard analítico de esta planilla"
+              >
+                📈 Dashboard
+              </button>
+            )}
             <button
               type="button"
               className="gsb-drawer-btn-icon"
@@ -300,10 +333,10 @@ export default function MenuLateralInventario({
                     <div className="gsb-card-modulo-body">
                       <h3 className="gsb-card-title">Cantidad total</h3>
                       <div className="gsb-card-num">
-                        {tarjetas.cantidad_total?.numero || '985 uds en bodega'}
+                        {tarjetas.cantidad_total?.numero || `${indicadores.unidades_bodega ?? 0} uds en bodega`}
                       </div>
                       <div className="gsb-card-sub">
-                        {tarjetas.cantidad_total?.subtitulo || '9 productos con stock en bodega'}
+                        {tarjetas.cantidad_total?.subtitulo || '0 productos con stock en bodega'}
                       </div>
                     </div>
                   </button>
@@ -325,10 +358,10 @@ export default function MenuLateralInventario({
                     <div className="gsb-card-modulo-body">
                       <h3 className="gsb-card-title">Salidas</h3>
                       <div className="gsb-card-num">
-                        {tarjetas.salidas?.numero || '24 despachos'}
+                        {tarjetas.salidas?.numero || `${indicadores.salidas_totales ?? 0} despachos`}
                       </div>
                       <div className="gsb-card-sub">
-                        {tarjetas.salidas?.subtitulo || '19 pendientes de instalación'}
+                        {tarjetas.salidas?.subtitulo || `${indicadores.pendientes_instalar ?? 0} pendientes de instalación`}
                       </div>
                     </div>
                   </button>
@@ -349,34 +382,54 @@ export default function MenuLateralInventario({
                     <div className="gsb-card-modulo-body">
                       <h3 className="gsb-card-title">Equipos en técnicos</h3>
                       <div className="gsb-card-num">
-                        {tarjetas.equipos_tecnicos?.numero || '5 técnicos activos'}
+                        {tarjetas.equipos_tecnicos?.numero || '0 técnicos activos'}
                       </div>
                       <div className="gsb-card-sub">
-                        {tarjetas.equipos_tecnicos?.subtitulo || '19 unidades en manos de técnicos'}
+                        {tarjetas.equipos_tecnicos?.subtitulo || '0 unidades en manos de técnicos'}
                       </div>
                     </div>
                   </button>
 
-                  {/* Tarjeta 4: Préstamos (Comware no tiene hoja -> Deshabilitada) */}
-                  <div
-                    className={`gsb-card-modulo gsb-card-modulo--prestamos ${
-                      !tarjetas.prestamos?.disponible ? 'gsb-card-modulo--deshabilitado' : ''
-                    }`}
-                  >
-                    <div className="gsb-card-modulo-head">
-                      <div className="gsb-card-icon-box gsb-card-icon-box--ambar">📋</div>
-                      {tarjetas.prestamos?.disponible && <span className="gsb-card-flecha">→</span>}
-                    </div>
-                    <div className="gsb-card-modulo-body">
-                      <h3 className="gsb-card-title">Préstamos</h3>
-                      <div className="gsb-card-num">
-                        {tarjetas.prestamos?.numero || '0 uds prestadas'}
+                  {/* Tarjeta 4: Préstamos */}
+                  {tarjetas.prestamos?.disponible ? (
+                    <button
+                      type="button"
+                      className="gsb-card-modulo gsb-card-modulo--prestamos"
+                      onClick={() => {
+                        setSeccionActiva('prestamos');
+                        setBusquedaDetalle('');
+                      }}
+                    >
+                      <div className="gsb-card-modulo-head">
+                        <div className="gsb-card-icon-box gsb-card-icon-box--ambar">📋</div>
+                        <span className="gsb-card-flecha">→</span>
                       </div>
-                      <div className="gsb-card-sub">
-                        {tarjetas.prestamos?.subtitulo || 'Sin hoja de préstamos en el Excel'}
+                      <div className="gsb-card-modulo-body">
+                        <h3 className="gsb-card-title">Préstamos</h3>
+                        <div className="gsb-card-num">
+                          {tarjetas.prestamos?.numero || '0 uds prestadas'}
+                        </div>
+                        <div className="gsb-card-sub">
+                          {tarjetas.prestamos?.subtitulo || 'Equipos en calidad de préstamo'}
+                        </div>
+                      </div>
+                    </button>
+                  ) : (
+                    <div className="gsb-card-modulo gsb-card-modulo--prestamos gsb-card-modulo--deshabilitado">
+                      <div className="gsb-card-modulo-head">
+                        <div className="gsb-card-icon-box gsb-card-icon-box--ambar">📋</div>
+                      </div>
+                      <div className="gsb-card-modulo-body">
+                        <h3 className="gsb-card-title">Préstamos</h3>
+                        <div className="gsb-card-num">
+                          {tarjetas.prestamos?.numero || '0 uds prestadas'}
+                        </div>
+                        <div className="gsb-card-sub">
+                          {tarjetas.prestamos?.subtitulo || 'Sin préstamos registrados'}
+                        </div>
                       </div>
                     </div>
-                  </div>
+                  )}
 
                   {/* Tarjeta 5: Compras Recibidas */}
                   <button
@@ -394,7 +447,7 @@ export default function MenuLateralInventario({
                     <div className="gsb-card-modulo-body">
                       <h3 className="gsb-card-title">Compras recibidas</h3>
                       <div className="gsb-card-num">
-                        {tarjetas.compras?.numero || '1.009 unidades'}
+                        {tarjetas.compras?.numero || '0 unidades'}
                       </div>
                       <div className="gsb-card-sub">
                         {tarjetas.compras?.subtitulo || 'Ingresos por compras registradas'}
@@ -469,21 +522,21 @@ export default function MenuLateralInventario({
                       className={`gsb-chip-btn ${filtroSalidas === 'todas' ? 'gsb-chip-btn--activo' : ''}`}
                       onClick={() => setFiltroSalidas('todas')}
                     >
-                      Todas ({tarjetas.salidas?.resumen_estados?.total || 24})
+                      Todas ({tarjetas.salidas?.resumen_estados?.total ?? 0})
                     </button>
                     <button
                       type="button"
                       className={`gsb-chip-btn ${filtroSalidas === 'instalado' ? 'gsb-chip-btn--activo' : ''}`}
                       onClick={() => setFiltroSalidas('instalado')}
                     >
-                      Instaladas ({tarjetas.salidas?.resumen_estados?.instaladas || 5})
+                      Instaladas ({tarjetas.salidas?.resumen_estados?.instaladas ?? 0})
                     </button>
                     <button
                       type="button"
                       className={`gsb-chip-btn ${filtroSalidas === 'pendiente' ? 'gsb-chip-btn--activo' : ''}`}
                       onClick={() => setFiltroSalidas('pendiente')}
                     >
-                      Pendientes ({tarjetas.salidas?.resumen_estados?.pendientes || 19})
+                      Pendientes ({tarjetas.salidas?.resumen_estados?.pendientes ?? 0})
                     </button>
                   </div>
 
@@ -601,6 +654,57 @@ export default function MenuLateralInventario({
                 </div>
               )}
 
+              {/* ── Subvista 4: Préstamos ── */}
+              {seccionActiva === 'prestamos' && (
+                <div className="gsb-detalle-box">
+                  <div className="gsb-detalle-toolbar">
+                    <input
+                      type="text"
+                      className="gsb-detalle-input"
+                      placeholder="Buscar equipo, serial, destino u observación..."
+                      value={busquedaDetalle}
+                      onChange={(e) => setBusquedaDetalle(e.target.value)}
+                    />
+                    <span className="gsb-detalle-conteo">
+                      {prestamosFiltrados.length} registros
+                    </span>
+                  </div>
+
+                  <div className="gsb-detalle-tabla-wrapper">
+                    <table className="gsb-detalle-tabla">
+                      <thead>
+                        <tr>
+                          <th>#</th>
+                          <th>Descripción</th>
+                          <th>Serial</th>
+                          <th>Oficina / Destino</th>
+                          <th>Técnico</th>
+                          <th>Fecha</th>
+                          <th>Observación</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {prestamosFiltrados.map((p, idx) => (
+                          <tr key={p.id || idx}>
+                            <td className="td-idx">{idx + 1}</td>
+                            <td className="td-nombre">{p.descripcion}</td>
+                            <td>{p.serial || <span className="td-muted">—</span>}</td>
+                            <td>{p.oficina || <span className="td-muted">—</span>}</td>
+                            <td>{p.tecnico || <span className="td-muted">—</span>}</td>
+                            <td className="td-fecha">{p.fecha_despacho || '—'}</td>
+                            <td>{p.observacion || <span className="td-muted">—</span>}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="gsb-detalle-footer">
+                    Total en préstamo: <strong>{tarjetas.prestamos?.total_unidades ?? prestamosFiltrados.length} unidades</strong>
+                  </div>
+                </div>
+              )}
+
               {/* ── Subvista 5: Compras Recibidas ── */}
               {seccionActiva === 'compras' && (
                 <div className="gsb-detalle-box">
@@ -645,7 +749,7 @@ export default function MenuLateralInventario({
                   </div>
 
                   <div className="gsb-detalle-footer">
-                    Total acumulado recibido: <strong>1.009 unidades</strong>
+                    Total acumulado recibido: <strong>{Number(tarjetas.compras?.total_unidades ?? 0).toLocaleString('es-CO')} unidades</strong>
                   </div>
                 </div>
               )}

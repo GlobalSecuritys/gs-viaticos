@@ -1,4 +1,4 @@
-﻿from fastapi import FastAPI
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from app.routers.admin import router as admin_router
@@ -40,7 +40,12 @@ from app.models.calidad_procesos import (
 from app.models.bitacora_backup import BitacoraBackup
 from app.models.estadistica_asignacion_archivada import EstadisticaAsignacionArchivada
 from app.models.inventario import InventarioPlanilla, InventarioItem, InventarioMovimiento
-from app.models.inventario_registros import InventarioRegistro, InventarioHistorialMovimiento
+from app.models.inventario_registros import (
+    InventarioRegistro,
+    InventarioHistorialMovimiento,
+    InventarioPrevisualizacionExcel,
+    InventarioCargaExcel,
+)
 from app.models.configuracion_general import ConfiguracionGeneral
 from app.models.escuela_archivo import EscuelaArchivoEstudiante
 from app.models.evaluacion_desempeno import (
@@ -152,6 +157,8 @@ def startup_db_check():
         InventarioMovimiento.__table__.create(bind=engine, checkfirst=True)
         InventarioRegistro.__table__.create(bind=engine, checkfirst=True)
         InventarioHistorialMovimiento.__table__.create(bind=engine, checkfirst=True)
+        InventarioPrevisualizacionExcel.__table__.create(bind=engine, checkfirst=True)
+        InventarioCargaExcel.__table__.create(bind=engine, checkfirst=True)
         EvaluacionDesempeno.__table__.create(bind=engine, checkfirst=True)
         EvaluacionCompromiso.__table__.create(bind=engine, checkfirst=True)
         EvaluacionPeriodoTecnico.__table__.create(bind=engine, checkfirst=True)

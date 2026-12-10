@@ -50,6 +50,8 @@ class ExcelContenidoResponse(BaseModel):
     hoja_vacia: bool = False
     columnas: List[str] = []
     total_filas: int = 0
+    limit: int = 50
+    offset: int = 0
     filas: List[Dict[str, Any]] = []
     mensaje: Optional[str] = None
 

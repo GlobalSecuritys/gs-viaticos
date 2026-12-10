@@ -27,6 +27,7 @@ import CalidadDetalleProceso from './pages/CalidadDetalleProceso';
 import SeccionEnConstruccion from './pages/SeccionEnConstruccion';
 import EscuelaGSB from './pages/EscuelaGSB';
 import Inventario from './pages/Inventario';
+import InventarioDashboard from './pages/InventarioDashboard';
 import NevadaNavidad from './components/NevadaNavidad';
 
 export default function App() {
@@ -266,6 +267,16 @@ export default function App() {
               <PrivateRoute>
                 <NoTecnicoRoute>
                   <Inventario />
+                </NoTecnicoRoute>
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/inventario/planillas/:id/dashboard"
+            element={
+              <PrivateRoute>
+                <NoTecnicoRoute>
+                  <InventarioDashboard />
                 </NoTecnicoRoute>
               </PrivateRoute>
             }

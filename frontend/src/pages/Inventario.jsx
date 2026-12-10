@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useCallback, useEffect, useState, useRef } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { esAdministradorSeccion, tieneAccesoSeccion } from '../utils/permisos';
 import { formatApiError } from '../utils/formatError';
@@ -9,12 +9,15 @@ import {
   obtenerDatosExcel,
   buscarEnExcel,
   guardarSalidaRegistro,
-  obtenerLecturaInteligente,
+  descargarExcelPlanilla,
+  listarCargasExcel,
+  revertirUltimaCargaExcel,
 } from '../services/inventario';
 import MantenimientoView from '../components/inventario/mantenimiento/MantenimientoView';
 import MenuLateralInventario from '../components/inventario/MenuLateralInventario';
 import ModalEntrada from '../components/inventario/ModalEntrada';
 import ModalSalida from '../components/inventario/ModalSalida';
+import ModalSubirExcel from '../components/inventario/ModalSubirExcel';
 import './Inventario.css';
 
 // Constante para el piloto Mantenimiento 2026
@@ -33,8 +36,20 @@ function getMeta(orden) {
   return PLANILLA_META[orden] || { emoji: '📋', color: 'planilla-default', etiqueta: '' };
 }
 
+function fmtFechaHoraFija(dateObj = new Date()) {
+  const d = dateObj instanceof Date ? dateObj : new Date(dateObj);
+  if (Number.isNaN(d.getTime())) return '--/--/---- --:--';
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yyyy = d.getFullYear();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  return `${dd}/${mm}/${yyyy} ${hh}:${min}`;
+}
+
 export default function Inventario() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { user } = useAuth();
   const puedeEditar = user?.rol === 'superadmin' || esAdministradorSeccion(user, 'IN');
   const puedeVer = puedeEditar || tieneAccesoSeccion(user, 'IN');
@@ -48,18 +63,28 @@ export default function Inventario() {
   const [cargandoPlanillas, setCargandoPlanillas] = useState(false);
   const [planillaSeleccionada, setPlanillaSeleccionada] = useState(null); // null = home
 
+  // ── Menú Excel dropdown, Subir Excel y Reversión ──────────────────────────
+  const [menuExcelAbierto, setMenuExcelAbierto] = useState(false);
+  const menuExcelRef = useRef(null);
+  const [modalSubirExcel, setModalSubirExcel] = useState(false);
+  const [modalRevertir, setModalRevertir] = useState(false);
+  const [revirtiendo, setRevirtiendo] = useState(false);
+  const [cargasInfo, setCargasInfo] = useState({ tiene_revertible: false, cargas: [] });
+  const [descargandoExcel, setDescargandoExcel] = useState(false);
+  const [ultimaActualizacion, setUltimaActualizacion] = useState('');
+  const [alertaQuery, setAlertaQuery] = useState(null); // { serial, fila } desde Dashboard
+
   // ── Piloto Lectura Inteligente (exclusivo Mantenimiento 2026: planilla_id = 1) ─
   const [lecturaInteligente, setLecturaInteligente] = useState(null);
-  const [cargandoLectura, setCargandoLectura] = useState(false);
+  const [cargandoLectura] = useState(false);
   // ── Stock por producto: filtros UI ──────────────────────────────────────────
   const [busquedaProducto, setBusquedaProducto] = useState('');
   const [filtroStockProductos, setFiltroStockProductos] = useState('con_stock'); // 'con_stock' | 'sin_stock' | 'todos'
 
   // ── Vista activa: 'excel' | 'buscar' | 'salida' (dentro de una planilla) ─
   const [vistaActiva, setVistaActiva] = useState('excel');
-  const [panelFiltroAbierto, setPanelFiltroAbierto] = useState(false);
 
-  // ── Datos Excel ───────────────────────────────────────────────────────────
+  // ── Datos Excel (paginados en servidor) ───────────────────────────────────
   const [cargandoExcel, setCargandoExcel] = useState(false);
   const [excelData, setExcelData] = useState({
     existe: false,
@@ -70,14 +95,19 @@ export default function Inventario() {
     hoja_vacia: false,
     columnas: [],
     total_filas: 0,
+    limit: 50,
+    offset: 0,
     filas: [],
     mensaje: null,
   });
   const [hojaSeleccionada, setHojaSeleccionada] = useState('');
 
-  // Filtros dinámicos
-  const [filtroTextoGlobal, setFiltroTextoGlobal] = useState('');
-  const [filtrosColumnas, setFiltrosColumnas] = useState({});
+  // Paginación y filtros en servidor (50/100 filas por página)
+  const [limitPag, setLimitPag] = useState(50);
+  const [paginaActual, setPaginaActual] = useState(1);
+  const [busquedaInput, setBusquedaInput] = useState('');
+  const [busquedaAplicada, setBusquedaAplicada] = useState('');
+  const [estadoFiltro, setEstadoFiltro] = useState('todos'); // 'todos' | 'bodega' | 'salida' | 'prestamo'
 
   // ── Formulario 1: Buscar equipo ───────────────────────────────────────────
   const [formBuscar, setFormBuscar] = useState({ serial: '', oficina: '', tecnico: '', fecha: '' });
@@ -98,7 +128,7 @@ export default function Inventario() {
 
   // ── Modales Entrada / Salida (app-managed) ────────────────────────────────
   const PLANILLA_COMWARE_ID = 2;
-  const esAppManaged = planillaSeleccionada?.id === PLANILLA_COMWARE_ID;
+  const esAppManaged = planillaSeleccionada?.fuente === 'app' || planillaSeleccionada?.id === PLANILLA_COMWARE_ID;
   const [modalEntradaAbierto, setModalEntradaAbierto] = useState(false);
   const [modalSalidaAbierto, setModalSalidaAbierto] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
@@ -108,22 +138,26 @@ export default function Inventario() {
     setTimeout(() => setToastMsg(''), 4000);
   };
 
-  const handleEntradaExito = (resumen, mensaje) => {
-    setModalEntradaAbierto(false);
-    mostrarToast(mensaje || 'Entrada registrada correctamente.');
-    setRefreshMenuCounter((c) => c + 1);
-    // Re-cargar datos de la planilla
-    if (planillaSeleccionada) cargarExcel(planillaSeleccionada);
-    cargarPlanillas();
-  };
+  // Cerrar dropdown Excel al hacer clic fuera
+  useEffect(() => {
+    const onDocClick = (e) => {
+      if (menuExcelRef.current && !menuExcelRef.current.contains(e.target)) {
+        setMenuExcelAbierto(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, []);
 
-  const handleSalidaExito = (resumen, mensaje) => {
-    setModalSalidaAbierto(false);
-    mostrarToast(mensaje || 'Salida registrada correctamente.');
-    setRefreshMenuCounter((c) => c + 1);
-    if (planillaSeleccionada) cargarExcel(planillaSeleccionada);
-    cargarPlanillas();
-  };
+  const cargarHistorialCargas = useCallback(async (pid) => {
+    if (!pid) return;
+    try {
+      const resp = await listarCargasExcel(pid);
+      setCargasInfo(resp);
+    } catch {
+      setCargasInfo({ tiene_revertible: false, cargas: [] });
+    }
+  }, []);
 
   // ── Cargar ficha SGC para botón Volver ────────────────────────────────────
   useEffect(() => {
@@ -135,7 +169,7 @@ export default function Inventario() {
       .catch(() => {});
   }, []);
 
-  // ── Cargar planillas al montar ────────────────────────────────────────────
+  // ── Cargar planillas al montar (y refrescar conteos de tarjetas/encabezado) ─
   const cargarPlanillas = useCallback(async () => {
     if (!puedeVer) return;
     setCargandoPlanillas(true);
@@ -143,6 +177,11 @@ export default function Inventario() {
     try {
       const data = await listarPlanillas();
       setPlanillas(data);
+      setPlanillaSeleccionada((prev) => {
+        if (!prev) return prev;
+        const actualizada = data.find((p) => p.id === prev.id);
+        return actualizada ? { ...prev, ...actualizada } : prev;
+      });
     } catch (err) {
       setError(formatApiError(err, 'No se pudieron cargar las planillas de inventario.'));
     } finally {
@@ -154,61 +193,203 @@ export default function Inventario() {
     cargarPlanillas();
   }, [cargarPlanillas]);
 
-  // ── Cargar datos del Excel (dentro de una planilla) ───────────────────────
-  const cargarExcel = useCallback(async (hoja = '', planilla = null) => {
+  // ── Cargar página del Excel en servidor (50 / 100 filas) ─────────────────
+  const cargarExcel = useCallback(async (hoja = '', planilla = null, opts = {}) => {
     const pl = planilla || planillaSeleccionada;
+    if (!pl) return;
+    const lim = opts.limit ?? limitPag;
+    const pag = opts.pagina ?? paginaActual;
+    const qVal = opts.q !== undefined ? opts.q : busquedaAplicada;
+    const estVal = opts.estado !== undefined ? opts.estado : estadoFiltro;
+
     setCargandoExcel(true);
     setError('');
     try {
       const data = await obtenerDatosExcel({
         hoja,
-        limit: 1500,
-        planilla_id: pl?.id,
-        planilla_nombre: pl?.nombre,
+        limit: lim,
+        offset: Math.max(0, (pag - 1) * lim),
+        q: qVal,
+        estado: estVal,
+        planilla_id: pl.id,
+        planilla_nombre: pl.nombre,
+        serial_filtro: opts.serial,
+        fila_filtro: opts.fila,
       });
       setExcelData(data);
       if (data.hoja_activa) setHojaSeleccionada(data.hoja_activa);
+      setUltimaActualizacion(fmtFechaHoraFija());
     } catch (err) {
       setError(formatApiError(err, 'No se pudo leer el archivo Excel en el servidor.'));
     } finally {
       setCargandoExcel(false);
     }
-  }, [planillaSeleccionada]);
+  }, [planillaSeleccionada, limitPag, paginaActual, busquedaAplicada, estadoFiltro]);
+
+  const handleEntradaExito = (_resumen, mensaje) => {
+    setModalEntradaAbierto(false);
+    mostrarToast(mensaje || 'Entrada registrada correctamente.');
+    setRefreshMenuCounter((c) => c + 1);
+    if (planillaSeleccionada) {
+      cargarExcel(hojaSeleccionada, planillaSeleccionada);
+    }
+    cargarPlanillas();
+  };
+
+  const handleSalidaExito = (_resumen, mensaje) => {
+    setModalSalidaAbierto(false);
+    mostrarToast(mensaje || 'Salida registrada correctamente.');
+    setRefreshMenuCounter((c) => c + 1);
+    if (planillaSeleccionada) {
+      cargarExcel(hojaSeleccionada, planillaSeleccionada);
+    }
+    cargarPlanillas();
+  };
+
+  const handleSubirExcelExito = (resp) => {
+    setModalSubirExcel(false);
+    mostrarToast(resp?.mensaje || 'Excel actualizado correctamente.');
+    setRefreshMenuCounter((c) => c + 1);
+    setPaginaActual(1);
+    setBusquedaInput('');
+    setBusquedaAplicada('');
+    setEstadoFiltro('todos');
+    if (planillaSeleccionada) {
+      cargarExcel('', planillaSeleccionada, { pagina: 1, q: '', estado: 'todos' });
+      cargarHistorialCargas(planillaSeleccionada.id);
+    }
+    cargarPlanillas();
+  };
+
+  const handleDescargarExcel = async () => {
+    if (!planillaSeleccionada || descargandoExcel) return;
+    setMenuExcelAbierto(false);
+    setDescargandoExcel(true);
+    try {
+      await descargarExcelPlanilla(
+        planillaSeleccionada.id,
+        `${planillaSeleccionada.nombre || 'inventario'}.xlsx`
+      );
+      mostrarToast('Descarga de Excel iniciada.');
+    } catch (err) {
+      setError(formatApiError(err, 'No se pudo descargar el Excel de la planilla.'));
+    } finally {
+      setDescargandoExcel(false);
+    }
+  };
+
+  const handleConfirmarRevertir = async () => {
+    if (!planillaSeleccionada || revirtiendo) return;
+    setRevirtiendo(true);
+    try {
+      const resp = await revertirUltimaCargaExcel(planillaSeleccionada.id);
+      setModalRevertir(false);
+      mostrarToast(resp?.mensaje || 'Carga revertida correctamente.');
+      setRefreshMenuCounter((c) => c + 1);
+      setPaginaActual(1);
+      cargarExcel('', planillaSeleccionada, { pagina: 1 });
+      cargarHistorialCargas(planillaSeleccionada.id);
+      cargarPlanillas();
+    } catch (err) {
+      setError(formatApiError(err, 'No se pudo revertir la última carga.'));
+    } finally {
+      setRevirtiendo(false);
+    }
+  };
+
+  // Cargar historial de cargas una sola vez al seleccionar planilla (sin polling)
+  const planillaSelId = planillaSeleccionada?.id;
+  useEffect(() => {
+    if (!planillaSelId) return;
+    cargarHistorialCargas(planillaSelId);
+  }, [planillaSelId, cargarHistorialCargas]);
+
+  // Abrir planilla automáticamente si viene ?planilla=<id> (ej. clic en alerta del Dashboard)
+  useEffect(() => {
+    const pidParam = Number(searchParams.get('planilla'));
+    if (!pidParam || planillas.length === 0) return;
+    const encontrada = planillas.find((p) => p.id === pidParam);
+    if (!encontrada) return;
+    const serialParam = searchParams.get('serial') || '';
+    const filaParam = searchParams.get('fila') ? Number(searchParams.get('fila')) : null;
+
+    setPlanillaSeleccionada(encontrada);
+    setMenuExcelAbierto(false);
+    setPaginaActual(1);
+    setEstadoFiltro('todos');
+
+    if (encontrada.id === PLANILLA_PILOTO_EXCEL) {
+      setVistaActiva('mantenimiento');
+      setSearchParams({}, { replace: true });
+      return;
+    }
+
+    setVistaActiva('excel');
+    if (serialParam || filaParam !== null) {
+      setAlertaQuery({ serial: serialParam || null, fila: filaParam });
+      if (encontrada.fuente === 'app') {
+        setBusquedaInput('');
+        setBusquedaAplicada('');
+        cargarExcel('', encontrada, { pagina: 1, q: '', estado: 'todos', serial: serialParam || undefined, fila: filaParam ?? undefined });
+      } else {
+        const qVal = serialParam || String(filaParam || '');
+        setBusquedaInput(qVal);
+        setBusquedaAplicada(qVal);
+        cargarExcel('', encontrada, { pagina: 1, q: qVal, estado: 'todos' });
+      }
+    } else {
+      setAlertaQuery(null);
+      setBusquedaInput('');
+      setBusquedaAplicada('');
+      cargarExcel('', encontrada, { pagina: 1, q: '', estado: 'todos' });
+    }
+    // Limpiar query params tras aplicarlos para no sobreescribir navegación manual luego
+    setSearchParams({}, { replace: true });
+  }, [searchParams, planillas, cargarExcel, setSearchParams]);
 
   const cambiarHoja = (nombreHoja) => {
     setHojaSeleccionada(nombreHoja);
-    setFiltroTextoGlobal('');
-    setFiltrosColumnas({});
-    cargarExcel(nombreHoja, planillaSeleccionada);
+    setPaginaActual(1);
+    cargarExcel(nombreHoja, planillaSeleccionada, { pagina: 1 });
   };
 
-  // Filas filtradas
-  const filasFiltradas = useMemo(() => {
-    if (!excelData.filas) return [];
-    return excelData.filas.filter((fila) => {
-      if (filtroTextoGlobal.trim()) {
-        const q = filtroTextoGlobal.toLowerCase();
-        const coincide = Object.values(fila).some((val) =>
-          String(val || '').toLowerCase().includes(q)
-        );
-        if (!coincide) return false;
-      }
-      for (const [col, valFiltro] of Object.entries(filtrosColumnas)) {
-        if (!valFiltro || !valFiltro.trim()) continue;
-        const valCelda = String(fila[col] || '').toLowerCase();
-        if (!valCelda.includes(valFiltro.toLowerCase())) return false;
-      }
-      return true;
-    });
-  }, [excelData.filas, filtroTextoGlobal, filtrosColumnas]);
+  const handleEjecutarBusquedaTabla = (e) => {
+    if (e) e.preventDefault();
+    const qNorm = busquedaInput.trim();
+    setBusquedaAplicada(qNorm);
+    setPaginaActual(1);
+    cargarExcel(hojaSeleccionada, planillaSeleccionada, { pagina: 1, q: qNorm });
+  };
+
+  const handleCambiarEstadoFiltro = (nuevoEstado) => {
+    setEstadoFiltro(nuevoEstado);
+    setPaginaActual(1);
+    cargarExcel(hojaSeleccionada, planillaSeleccionada, { pagina: 1, estado: nuevoEstado });
+  };
+
+  const handleCambiarLimitPag = (nuevoLim) => {
+    const limNum = Number(nuevoLim) || 50;
+    setLimitPag(limNum);
+    setPaginaActual(1);
+    cargarExcel(hojaSeleccionada, planillaSeleccionada, { pagina: 1, limit: limNum });
+  };
+
+  const handleCambiarPagina = (nuevaPag) => {
+    setPaginaActual(nuevaPag);
+    cargarExcel(hojaSeleccionada, planillaSeleccionada, { pagina: nuevaPag });
+  };
 
   // ── Abrir una planilla ────────────────────────────────────────────────────
   const abrirPlanilla = (planilla) => {
     setPlanillaSeleccionada(planilla);
     setVistaActiva('excel');
-    setFiltroTextoGlobal('');
-    setFiltrosColumnas({});
-    setPanelFiltroAbierto(false);
+    setPaginaActual(1);
+    setLimitPag(50);
+    setBusquedaInput('');
+    setBusquedaAplicada('');
+    setEstadoFiltro('todos');
+    setAlertaQuery(null);
+    setMenuExcelAbierto(false);
     // Piloto: Mantenimiento 2026 utiliza la nueva vista optimizada sin carga anticipada de tablas
     if (planilla.id === PLANILLA_PILOTO_EXCEL) {
       setVistaActiva('mantenimiento');
@@ -217,7 +398,7 @@ export default function Inventario() {
     }
 
     setVistaActiva('excel');
-    cargarExcel('', planilla);
+    cargarExcel('', planilla, { pagina: 1, limit: 50, q: '', estado: 'todos' });
     setLecturaInteligente(null);
   };
 
@@ -225,6 +406,8 @@ export default function Inventario() {
     setPlanillaSeleccionada(null);
     setLecturaInteligente(null);
     setVistaActiva('excel');
+    setAlertaQuery(null);
+    setMenuExcelAbierto(false);
     setError('');
     setFeedback('');
     cargarPlanillas(); // Refrescar conteos
@@ -661,27 +844,83 @@ export default function Inventario() {
       {/* ── BARRA DE HERRAMIENTAS ── */}
       <section className="sgc-inv-toolbar-container">
         <div className="sgc-inv-toolbar-left">
-          <button
-            type="button"
-            className={`sgc-inv-btn-accion ${vistaActiva === 'excel' ? 'sgc-inv-btn-accion--activo' : ''}`}
-            onClick={() => setVistaActiva('excel')}
-            title="Visualizar el contenido del archivo Excel maestro"
-          >
-            <span className="sgc-inv-btn-icon">📊</span>
-            <span>Excel</span>
-          </button>
+          {/* Botón desplegable [📊 Excel ▾] */}
+          <div className="sgc-inv-dropdown-wrap" ref={menuExcelRef}>
+            <button
+              type="button"
+              className={`sgc-inv-btn-accion ${vistaActiva === 'excel' ? 'sgc-inv-btn-accion--activo' : ''}`}
+              onClick={() => setMenuExcelAbierto((prev) => !prev)}
+              aria-expanded={menuExcelAbierto}
+              title="Opciones de Excel: ver tabla, descargar o cargar actualizado"
+            >
+              <span className="sgc-inv-btn-icon">📊</span>
+              <span>Excel ▾</span>
+            </button>
+
+            {menuExcelAbierto && (
+              <div className="sgc-inv-dropdown-menu">
+                <button
+                  type="button"
+                  className="sgc-inv-dropdown-item"
+                  onClick={() => {
+                    setVistaActiva('excel');
+                    setMenuExcelAbierto(false);
+                  }}
+                >
+                  👁 Ver Excel en pantalla
+                </button>
+                <button
+                  type="button"
+                  className="sgc-inv-dropdown-item"
+                  onClick={handleDescargarExcel}
+                  disabled={descargandoExcel}
+                >
+                  ⬇ {descargandoExcel ? 'Descargando...' : 'Descargar Excel actualizado'}
+                </button>
+                {puedeEditar && cargasInfo.tiene_revertible && (
+                  <>
+                    <div className="sgc-inv-dropdown-sep" />
+                    <button
+                      type="button"
+                      className="sgc-inv-dropdown-item sgc-inv-dropdown-item--danger"
+                      onClick={() => {
+                        setMenuExcelAbierto(false);
+                        setModalRevertir(true);
+                      }}
+                    >
+                      ↺ Revertir última carga
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          {puedeEditar && (
+            <button
+              type="button"
+              className="sgc-inv-btn-accion sgc-inv-btn-accion--subir"
+              onClick={() => setModalSubirExcel(true)}
+              title="Subir archivo Excel (.xlsx) actualizado para esta planilla"
+            >
+              <span className="sgc-inv-btn-icon">⬆</span>
+              <span>Subir Excel</span>
+            </button>
+          )}
 
           <button
             type="button"
-            className={`sgc-inv-btn-accion ${panelFiltroAbierto ? 'sgc-inv-btn-accion--filtro-activo' : ''}`}
+            className="sgc-inv-btn-accion"
             onClick={() => {
               setVistaActiva('excel');
-              setPanelFiltroAbierto((prev) => !prev);
+              cargarExcel(hojaSeleccionada, planillaSeleccionada);
+              cargarPlanillas();
             }}
-            title="Abrir u ocultar panel de filtros"
+            disabled={cargandoExcel}
+            title="Actualizar tabla y conteos manualmente"
           >
-            <span className="sgc-inv-btn-icon">🔍</span>
-            <span>Filtro {Object.values(filtrosColumnas).filter(Boolean).length > 0 || filtroTextoGlobal ? '(Activo)' : ''}</span>
+            <span className="sgc-inv-btn-icon">↻</span>
+            <span>Actualizar</span>
           </button>
 
           <button
@@ -694,7 +933,18 @@ export default function Inventario() {
             <span>Buscar equipo / Salida</span>
           </button>
 
-          {/* ── Botones Entrada / Salida app-managed (solo Comware) ── */}
+          {/* ── Botón Dashboard independiente de esta planilla ── */}
+          <button
+            type="button"
+            className="sgc-inv-btn-accion sgc-inv-btn-accion--dashboard"
+            onClick={() => navigate(`/inventario/planillas/${planillaSeleccionada.id}/dashboard`)}
+            title="Abrir Dashboard analítico de esta planilla"
+          >
+            <span className="sgc-inv-btn-icon">📈</span>
+            <span>Dashboard</span>
+          </button>
+
+          {/* ── Botones Entrada / Salida app-managed (solo Comware / fuente app) ── */}
           {esAppManaged && (
             <>
               <button
@@ -720,21 +970,50 @@ export default function Inventario() {
         </div>
 
         <div className="sgc-inv-toolbar-right">
+          {ultimaActualizacion && (
+            <span className="sgc-inv-sync-fijo">
+              Última actualización: {ultimaActualizacion}
+            </span>
+          )}
           <span className="sgc-inv-badge-archivo" title={excelData.archivo || ''}>
             📁 {excelData.archivo || (planillaSeleccionada ? `${planillaSeleccionada.nombre}.xlsx` : 'inventario.xlsx')}
           </span>
           {excelData.existe && (
-            <span className="sgc-inv-badge-filas">{excelData.total_filas} registros</span>
+            <span className="sgc-inv-badge-filas">{Number(excelData.total_filas || 0).toLocaleString('es-CO')} registros</span>
           )}
         </div>
       </section>
 
-      {/* ── VISTA 1: EXCEL ── */}
+      {alertaQuery && (
+        <div className="sgc-inv-alerta-filtro-banner">
+          <span>
+            🎯 Mostrando registro de alerta del Dashboard
+            {alertaQuery.serial ? ` · Serial: ${alertaQuery.serial}` : ''}
+            {alertaQuery.fila ? ` · Fila Excel #${alertaQuery.fila}` : ''}
+          </span>
+          <button
+            type="button"
+            className="sgc-inv-btn sgc-inv-btn--ghost sgc-inv-btn--sm"
+            onClick={() => {
+              setAlertaQuery(null);
+              setBusquedaInput('');
+              setBusquedaAplicada('');
+              setEstadoFiltro('todos');
+              setPaginaActual(1);
+              cargarExcel(hojaSeleccionada, planillaSeleccionada, { pagina: 1, q: '', estado: 'todos' });
+            }}
+          >
+            ✕ Mostrar todo el inventario
+          </button>
+        </div>
+      )}
+
+      {/* ── VISTA 1: EXCEL (TABLA LIVIANA PAGINADA EN SERVIDOR) ── */}
       {vistaActiva === 'excel' && (
         <section className="sgc-inv-seccion-excel">
           {excelData.hojas && excelData.hojas.length > 0 && (
             <div className="sgc-inv-hojas-bar">
-              <span className="sgc-inv-hojas-label">Hojas del Excel:</span>
+              <span className="sgc-inv-hojas-label">Hojas:</span>
               <div className="sgc-inv-hojas-pills">
                 {excelData.hojas.map((h) => {
                   const esVacia = excelData.hojas_meta?.[h]?.vacia ?? false;
@@ -746,7 +1025,7 @@ export default function Inventario() {
                       onClick={() => cambiarHoja(h)}
                       title={esVacia ? `${h.trim()} — Plantilla sin diligenciar` : h.trim()}
                     >
-                      {esVacia ? '📋' : '📄'} {h.trim()}
+                      {h.trim()}
                     </button>
                   );
                 })}
@@ -754,50 +1033,70 @@ export default function Inventario() {
             </div>
           )}
 
-          {panelFiltroAbierto && (
-            <div className="sgc-inv-panel-filtros animate-slide-down">
-              <div className="sgc-inv-filtros-head">
-                <h3 className="sgc-inv-filtros-titulo">Filtros sobre Hoja: {hojaSeleccionada}</h3>
-                {(filtroTextoGlobal || Object.values(filtrosColumnas).some(Boolean)) && (
-                  <button
-                    type="button"
-                    className="sgc-inv-btn-limpiar"
-                    onClick={() => { setFiltroTextoGlobal(''); setFiltrosColumnas({}); }}
-                  >
-                    ✕ Limpiar filtros
-                  </button>
-                )}
-              </div>
-              <div className="sgc-inv-filtro-global-box">
-                <input
-                  type="text"
-                  placeholder="Buscar texto en cualquier columna de esta hoja..."
-                  value={filtroTextoGlobal}
-                  onChange={(e) => setFiltroTextoGlobal(e.target.value)}
-                  className="sgc-inv-input sgc-inv-input--global"
-                />
-              </div>
-              <div className="sgc-inv-filtros-grid">
-                {excelData.columnas.slice(0, 8).map((col) => (
-                  <div key={col} className="sgc-inv-filtro-col-item">
-                    <label className="sgc-inv-filtro-col-label">{col}</label>
-                    <input
-                      type="text"
-                      placeholder={`Filtrar por ${col}...`}
-                      value={filtrosColumnas[col] || ''}
-                      onChange={(e) => setFiltrosColumnas((prev) => ({ ...prev, [col]: e.target.value }))}
-                      className="sgc-inv-input sgc-inv-input--sm"
-                    />
-                  </div>
-                ))}
-              </div>
+          {/* Barra simple de búsqueda + filtro estado + filas/página */}
+          <form className="sgc-inv-servidor-filtros" onSubmit={handleEjecutarBusquedaTabla}>
+            <div className="sgc-inv-servidor-search">
+              <input
+                type="text"
+                className="sgc-inv-input"
+                placeholder="Buscar por serial, descripción o técnico..."
+                value={busquedaInput}
+                onChange={(e) => setBusquedaInput(e.target.value)}
+              />
+              <button type="submit" className="sgc-inv-btn sgc-inv-btn--primary sgc-inv-btn--sm" disabled={cargandoExcel}>
+                🔍 Buscar
+              </button>
             </div>
-          )}
+
+            <div className="sgc-inv-servidor-selects">
+              <label className="sgc-inv-servidor-lbl">
+                Estado:
+                <select
+                  className="sgc-inv-select-sm"
+                  value={estadoFiltro}
+                  onChange={(e) => handleCambiarEstadoFiltro(e.target.value)}
+                >
+                  <option value="todos">Todos</option>
+                  <option value="bodega">Bodega</option>
+                  <option value="salida">Salida</option>
+                  <option value="prestamo">Préstamo</option>
+                </select>
+              </label>
+
+              <label className="sgc-inv-servidor-lbl">
+                Filas:
+                <select
+                  className="sgc-inv-select-sm"
+                  value={limitPag}
+                  onChange={(e) => handleCambiarLimitPag(e.target.value)}
+                >
+                  <option value={50}>50 / pág</option>
+                  <option value={100}>100 / pág</option>
+                </select>
+              </label>
+
+              {(busquedaAplicada || busquedaInput || estadoFiltro !== 'todos') && (
+                <button
+                  type="button"
+                  className="sgc-inv-btn sgc-inv-btn--ghost sgc-inv-btn--sm"
+                  onClick={() => {
+                    setBusquedaInput('');
+                    setBusquedaAplicada('');
+                    setEstadoFiltro('todos');
+                    setPaginaActual(1);
+                    cargarExcel(hojaSeleccionada, planillaSeleccionada, { pagina: 1, q: '', estado: 'todos' });
+                  }}
+                >
+                  ✕ Limpiar
+                </button>
+              )}
+            </div>
+          </form>
 
           {cargandoExcel ? (
             <div className="sgc-inv-cargando-box">
               <div className="sgc-inv-spinner" />
-              <p>Leyendo datos desde el servidor...</p>
+              <p>Leyendo página desde el servidor...</p>
             </div>
           ) : !excelData.existe ? (
             <div className="sgc-inv-vacio-box">
@@ -807,7 +1106,6 @@ export default function Inventario() {
                 {excelData.mensaje || (
                   <>
                     No se encontró el archivo Excel en <code>backend/data/migracion_inventario/</code>.
-                    Coloca el archivo Excel en la carpeta del servidor para visualizarlo aquí.
                   </>
                 )}
               </p>
@@ -828,34 +1126,23 @@ export default function Inventario() {
           ) : excelData.filas.length === 0 ? (
             <div className="sgc-inv-vacio-box">
               <span className="sgc-inv-vacio-icono">📋</span>
-              <h3>Sin datos en esta hoja</h3>
-              <p>La hoja <strong>{hojaSeleccionada}</strong> está vacía o no se encontraron filas.</p>
+              <h3>Sin resultados</h3>
+              <p>No se encontraron filas con los filtros actuales.</p>
             </div>
           ) : (() => {
-            // Detectar si estamos en la hoja SALIDAS de Comware para mostrar badge de estado
             const esHojaSalidas = hojaSeleccionada?.trim().toUpperCase() === 'SALIDAS';
             const esComware = planillaSeleccionada?.nombre?.toLowerCase().includes('comware');
-            const mostrarEstado = esHojaSalidas && esComware;
-            // Columnas visibles: excluir _estado (campo interno)
-            const columnasMostrar = excelData.columnas.filter(c => !c.startsWith('_'));
+            const mostrarEstado = esAppManaged || (esHojaSalidas && esComware);
+            const columnasMostrar = excelData.columnas.filter((c) => !c.startsWith('_'));
+            const totalFilas = Number(excelData.total_filas || 0);
+            const totalPaginas = Math.max(1, Math.ceil(totalFilas / limitPag));
+            const desdeIdx = totalFilas === 0 ? 0 : (paginaActual - 1) * limitPag + 1;
+            const hastaIdx = Math.min(totalFilas, paginaActual * limitPag);
 
             return (
               <>
-                {(filtroTextoGlobal || Object.values(filtrosColumnas).some(Boolean)) && (
-                  <div className="sgc-inv-filtro-resumen">
-                    Mostrando <strong>{filasFiltradas.length}</strong> de{' '}
-                    <strong>{excelData.filas.length}</strong> registros
-                    <button
-                      type="button"
-                      className="sgc-inv-btn-limpiar sgc-inv-btn-limpiar--inline"
-                      onClick={() => { setFiltroTextoGlobal(''); setFiltrosColumnas({}); }}
-                    >
-                      ✕ Quitar filtros
-                    </button>
-                  </div>
-                )}
                 <div className="sgc-inv-tabla-wrapper">
-                  <table className="sgc-inv-tabla">
+                  <table className="sgc-inv-tabla sgc-inv-tabla--simple">
                     <thead>
                       <tr>
                         {mostrarEstado && <th className="sgc-inv-th sgc-inv-th--estado">Estado</th>}
@@ -866,41 +1153,86 @@ export default function Inventario() {
                       </tr>
                     </thead>
                     <tbody>
-                      {filasFiltradas.slice(0, 500).map((fila, idx) => (
-                        <tr key={idx} className="sgc-inv-tr">
-                          {mostrarEstado && (
-                            <td className="sgc-inv-td sgc-inv-td--estado">
-                              {fila['_estado'] === 'instalado' ? (
-                                <span className="sgc-inv-badge sgc-inv-badge--verde">✓ Instalado</span>
-                              ) : (
-                                <span className="sgc-inv-badge sgc-inv-badge--ambar">⏳ Pendiente – en técnico</span>
-                              )}
-                            </td>
-                          )}
-                          {columnasMostrar.map((col) => (
-                            <td key={col} className="sgc-inv-td">{fila[col] ?? ''}</td>
-                          ))}
-                          {puedeEditar && (
-                            <td className="sgc-inv-td sgc-inv-td--accion">
-                              <button
-                                type="button"
-                                className="sgc-inv-btn-tabla-accion"
-                                onClick={() => irASalidaDesdeFila(fila)}
-                                title="Usar este equipo para registrar una salida"
-                              >
-                                📤 Salida
-                              </button>
-                            </td>
-                          )}
-                        </tr>
-                      ))}
+                      {excelData.filas.map((fila, idx) => {
+                        const estRaw = String(fila['_estado'] || 'stock').toLowerCase();
+                        const estTipo =
+                          estRaw === 'prestamo'
+                            ? 'prestamo'
+                            : estRaw === 'pendiente' || estRaw === 'instalado' || estRaw === 'salida'
+                            ? 'salida'
+                            : 'bodega';
+                        const estLabel =
+                          estTipo === 'prestamo'
+                            ? 'Préstamo'
+                            : estTipo === 'salida'
+                            ? 'Salida'
+                            : 'Bodega';
+                        const estTitle =
+                          estRaw === 'instalado'
+                            ? 'Salida instalada'
+                            : estRaw === 'pendiente'
+                            ? 'Salida pendiente de instalación'
+                            : estLabel;
+
+                        return (
+                          <tr key={fila._id || idx} className="sgc-inv-tr">
+                            {mostrarEstado && (
+                              <td className="sgc-inv-td sgc-inv-td--estado">
+                                <span
+                                  className={`sgc-inv-estado-ind sgc-inv-estado-ind--${estTipo}`}
+                                  title={estTitle}
+                                >
+                                  <span className="sgc-inv-estado-dot" />
+                                  {estLabel}
+                                </span>
+                              </td>
+                            )}
+                            {columnasMostrar.map((col) => (
+                              <td key={col} className="sgc-inv-td">{fila[col] ?? ''}</td>
+                            ))}
+                            {puedeEditar && (
+                              <td className="sgc-inv-td sgc-inv-td--accion">
+                                <button
+                                  type="button"
+                                  className="sgc-inv-btn-tabla-accion"
+                                  onClick={() => irASalidaDesdeFila(fila)}
+                                  title="Usar este equipo para registrar una salida"
+                                >
+                                  Salida
+                                </button>
+                              </td>
+                            )}
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
-                  {filasFiltradas.length > 500 && (
-                    <p className="sgc-inv-tabla-aviso">
-                      Mostrando primeros 500 de {filasFiltradas.length} resultados filtrados.
-                    </p>
-                  )}
+                </div>
+
+                {/* Paginación de servidor */}
+                <div className="sgc-inv-paginacion">
+                  <span className="sgc-inv-paginacion-info">
+                    Mostrando {desdeIdx.toLocaleString('es-CO')}–{hastaIdx.toLocaleString('es-CO')} de{' '}
+                    <strong>{totalFilas.toLocaleString('es-CO')}</strong> registros · Página {paginaActual} de {totalPaginas}
+                  </span>
+                  <div className="sgc-inv-paginacion-btns">
+                    <button
+                      type="button"
+                      className="sgc-inv-btn sgc-inv-btn--ghost sgc-inv-btn--sm"
+                      onClick={() => handleCambiarPagina(paginaActual - 1)}
+                      disabled={paginaActual <= 1 || cargandoExcel}
+                    >
+                      « Anterior
+                    </button>
+                    <button
+                      type="button"
+                      className="sgc-inv-btn sgc-inv-btn--ghost sgc-inv-btn--sm"
+                      onClick={() => handleCambiarPagina(paginaActual + 1)}
+                      disabled={paginaActual >= totalPaginas || cargandoExcel}
+                    >
+                      Siguiente »
+                    </button>
+                  </div>
                 </div>
               </>
             );
@@ -1117,7 +1449,7 @@ export default function Inventario() {
       <MenuLateralInventario
         planillaId={planillaSeleccionada.id}
         planillaNombre={planillaSeleccionada.nombre}
-        color={metaActiva.color === 'planilla-red' ? '#dc2626' : undefined}
+        color={planillaSeleccionada.color_hex || (metaActiva.color === 'planilla-red' ? '#dc2626' : '#2563eb')}
         onSeleccionarHoja={(nombreHoja) => cambiarHoja(nombreHoja)}
         refreshTrigger={refreshMenuCounter}
       />
@@ -1137,6 +1469,57 @@ export default function Inventario() {
           onSuccess={handleSalidaExito}
         />
       )}
+
+      {/* ── Modal Subir Excel actualizado (3 pasos) ── */}
+      {modalSubirExcel && (
+        <ModalSubirExcel
+          planillaId={planillaSeleccionada.id}
+          planillaNombre={planillaSeleccionada.nombre}
+          colorHex={planillaSeleccionada.color_hex || '#2563eb'}
+          onClose={() => setModalSubirExcel(false)}
+          onSuccess={handleSubirExcelExito}
+        />
+      )}
+
+      {/* ── Modal Confirmar Reversión de Última Carga ── */}
+      {modalRevertir && (() => {
+        const ultimaAplicada = cargasInfo.cargas?.find((c) => c.estado === 'aplicada');
+        return (
+          <div className="sgc-inv-modal-backdrop" onClick={() => !revirtiendo && setModalRevertir(false)}>
+            <div className="sgc-inv-modal-confirm" onClick={(e) => e.stopPropagation()}>
+              <h3>↺ Revertir última carga de Excel</h3>
+              <p>
+                Esta acción restaurará el inventario y el archivo Excel al estado inmediatamente anterior a la última carga aplicada.
+              </p>
+              {ultimaAplicada && (
+                <div className="sgc-inv-modal-confirm-info">
+                  <div><strong>Archivo cargado:</strong> {ultimaAplicada.nombre_archivo}</div>
+                  <div><strong>Fecha:</strong> {new Date(ultimaAplicada.fecha).toLocaleString('es-CO')}</div>
+                  <div><strong>Equipos:</strong> {Number(ultimaAplicada.total_equipos || 0).toLocaleString('es-CO')}</div>
+                </div>
+              )}
+              <div className="sgc-inv-modal-confirm-actions">
+                <button
+                  type="button"
+                  className="sgc-inv-btn sgc-inv-btn--ghost"
+                  onClick={() => setModalRevertir(false)}
+                  disabled={revirtiendo}
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  className="sgc-inv-btn sgc-inv-btn--danger"
+                  onClick={handleConfirmarRevertir}
+                  disabled={revirtiendo}
+                >
+                  {revirtiendo ? 'Revirtiendo...' : 'Sí, revertir carga'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* ── Toast de confirmación ── */}
       {toastMsg && (

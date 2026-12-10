@@ -39,6 +39,23 @@ _cache_mantenimiento_lock = threading.Lock()
 _cache_mantenimiento: Dict[str, Dict[str, Any]] = {}
 
 
+def invalidar_caches_excel(planilla_id: Optional[int] = None) -> None:
+    """Limpia cachés de archivos Excel y menú tras cualquier modificación o carga."""
+    with _cache_lock:
+        _cache_archivos.clear()
+    with _cache_mantenimiento_lock:
+        _cache_mantenimiento.clear()
+    with _cache_menu_lock:
+        _cache_menu.clear()
+
+
+try:
+    from app.services.inventario_locks import registrar_invalidador_cache
+    registrar_invalidador_cache(invalidar_caches_excel)
+except Exception:
+    pass
+
+
 def _normalizar_header(h: Any) -> str:
     """Normaliza encabezados reemplazando saltos de línea por espacio, colapsando espacios y a mayúsculas."""
     if h is None:
@@ -145,6 +162,16 @@ def resolver_ruta_excel(
     Returns:
         (ruta_absoluta, nombre_archivo) o (None, None) si no se encuentra.
     """
+    # Prioridad 0: Excel vivo si aplica para planilla app-managed
+    if (not archivo or not archivo.strip()) and planilla_id:
+        try:
+            from app.services.inventario_excel_sync import obtener_ruta_excel_vivo
+            ruta_vivo = obtener_ruta_excel_vivo(planilla_id)
+            if ruta_vivo and os.path.exists(ruta_vivo):
+                return ruta_vivo, os.path.basename(ruta_vivo)
+        except Exception:
+            pass
+
     archivos_disponibles = listar_archivos_excel_disponibles()
     if not archivos_disponibles:
         return None, None
@@ -395,11 +422,13 @@ def obtener_datos_inventario_excel(
     planilla_nombre: Optional[str] = None,
     archivo: Optional[str] = None,
     hoja: Optional[str] = None,
-    limit: int = 1500,
+    limit: int = 50,
     offset: int = 0,
     forzar_recarga: bool = False,
+    q: Optional[str] = None,
+    estado: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Retorna los datos del Excel correspondiente a la planilla o archivo indicado."""
+    """Retorna los datos del Excel correspondiente a la planilla o archivo indicado (paginado en servidor)."""
     ruta, nombre_archivo = resolver_ruta_excel(
         planilla_id=planilla_id,
         planilla_nombre=planilla_nombre,
@@ -416,6 +445,8 @@ def obtener_datos_inventario_excel(
             "hoja_activa": None,
             "columnas": [],
             "total_filas": 0,
+            "limit": limit,
+            "offset": offset,
             "filas": [],
             "mensaje": f"No se encontró un archivo Excel para '{ref_nombre}' en backend/data/migracion_inventario/.",
         }
@@ -443,9 +474,35 @@ def obtener_datos_inventario_excel(
     hoja_info = datos_hojas.get(hoja_activa, {}) if hoja_activa else {}
     columnas = hoja_info.get("columnas", [])
     todas_las_filas = hoja_info.get("filas", [])
+
+    # Filtros opcionales en servidor (búsqueda simple + estado si existe columna _estado)
+    q_clean = (q or "").strip().lower()
+    est_clean = (estado or "").strip().lower()
+    if q_clean or (est_clean and est_clean != "todos"):
+        filtradas = []
+        for fila in todas_las_filas:
+            if est_clean and est_clean != "todos":
+                f_est = str(fila.get("_estado") or "").strip().lower()
+                if est_clean in ("bodega", "stock") and f_est not in ("", "stock", "bodega"):
+                    continue
+                elif est_clean in ("salida", "salidas") and f_est not in ("salida", "pendiente", "instalado"):
+                    continue
+                elif est_clean in ("pendiente", "instalado", "prestamo") and f_est != est_clean:
+                    continue
+            if q_clean:
+                coincide = any(
+                    q_clean in str(val or "").lower()
+                    for k, val in fila.items()
+                    if not str(k).startswith("_")
+                )
+                if not coincide:
+                    continue
+            filtradas.append(fila)
+        todas_las_filas = filtradas
+
     total_filas = len(todas_las_filas)
 
-    # Paginación
+    # Paginación en servidor
     inicio = max(0, offset)
     fin = inicio + limit
     filas_paginadas = todas_las_filas[inicio:fin]
@@ -465,6 +522,8 @@ def obtener_datos_inventario_excel(
         "hoja_vacia": bool(hoja_info.get("vacia", False)),
         "columnas": columnas,
         "total_filas": total_filas,
+        "limit": limit,
+        "offset": offset,
         "filas": filas_paginadas,
         "mensaje": None,
     }
@@ -893,6 +952,411 @@ def obtener_resumen_menu(
         _cache_menu[ruta] = {"mtime": mtime, "datos": datos}
 
     return datos
+
+
+# =============================================================================
+# LECTURA RÁPIDA DESDE BD PARA PLANILLAS APP-MANAGED (Comware y futuras)
+# =============================================================================
+
+def _registro_a_fila_excel(r: Any) -> Dict[str, Any]:
+    (
+        rid, estado, fecha, num_orden, cod_barras, desc, cant, id_eq, serial,
+        ofic, tec, f_desp, obs, num_ord_desp, ofic_inst, f_inst, color_tag, extra
+    ) = r
+    fila_xl = extra.get("fila_excel") if isinstance(extra, dict) else None
+    return {
+        "_id": rid,
+        "_estado": estado,
+        "_etiqueta_color": color_tag or "",
+        "_fila_excel": fila_xl,
+        "FECHA": fecha.strftime("%Y-%m-%d") if fecha else "",
+        "DOCUMENTO": num_orden or "",
+        "CODIGO DE BARRAS": cod_barras or "",
+        "DESCRIPCIÓN": desc or "",
+        "CANTIDAD": str(cant or 1),
+        "ID. EQUIPO": id_eq or "",
+        "SERIALES GSB": serial or "",
+        "OFICINA": ofic or "",
+        "TECNICO": tec or "",
+        "FECHA DE SALIDA": f_desp.strftime("%Y-%m-%d") if f_desp else "",
+        "OBSERVACION": obs or "",
+        "NUMERO DE ORDEN": num_ord_desp or "",
+        "OFICINA INSTALADA": ofic_inst or "",
+        "FECHA DE INSTALACION": f_inst.strftime("%Y-%m-%d") if f_inst else "",
+    }
+
+
+def obtener_datos_app_desde_bd(
+    db: Any,
+    planilla_id: int,
+    hoja: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+    serial_filtro: Optional[str] = None,
+    fila_filtro: Optional[int] = None,
+    q: Optional[str] = None,
+    estado: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Sirve los registros paginados de una planilla fuente='app' desde PostgreSQL."""
+    from sqlalchemy import text
+    from app.services.inventario_excel_sync import obtener_ruta_excel_vivo_objetivo
+
+    hojas = ["TODOS", "INVENTARIO GENERAL", "SALIDAS ", "PRÉSTAMOS"]
+    hoja_norm = _normalizar_nombre_hoja(hoja) if hoja else "TODOS"
+    if hoja_norm == "INVENTARIO GENERAL":
+        hoja_activa = "INVENTARIO GENERAL"
+        cond_estado = "estado = 'stock'"
+    elif hoja_norm == "SALIDAS":
+        hoja_activa = "SALIDAS "
+        cond_estado = "estado IN ('pendiente', 'instalado')"
+    elif hoja_norm in ("PRESTAMOS", "PRÉSTAMOS"):
+        hoja_activa = "PRÉSTAMOS"
+        cond_estado = "estado = 'prestamo'"
+    else:
+        hoja_activa = "TODOS"
+        cond_estado = "1=1"
+
+    est_norm = (estado or "").strip().lower()
+    if est_norm and est_norm != "todos":
+        if est_norm in ("bodega", "stock"):
+            cond_estado = "estado = 'stock'"
+        elif est_norm in ("salida", "salidas"):
+            cond_estado = "estado IN ('pendiente', 'instalado')"
+        elif est_norm == "pendiente":
+            cond_estado = "estado = 'pendiente'"
+        elif est_norm == "instalado":
+            cond_estado = "estado = 'instalado'"
+        elif est_norm in ("prestamo", "préstamo"):
+            cond_estado = "estado = 'prestamo'"
+
+    params: Dict[str, Any] = {"pid": planilla_id, "lim": int(limit), "off": int(offset)}
+    cond_extra = ""
+    if q and q.strip():
+        cond_extra += (
+            " AND ("
+            "UPPER(COALESCE(serial, '')) LIKE :qpat "
+            "OR UPPER(COALESCE(descripcion, '')) LIKE :qpat "
+            "OR UPPER(COALESCE(tecnico, '')) LIKE :qpat"
+            ")"
+        )
+        params["qpat"] = f"%{q.strip().upper()}%"
+
+    if serial_filtro and serial_filtro.strip():
+        cond_extra += " AND UPPER(COALESCE(serial, '')) LIKE :sfil"
+        params["sfil"] = f"%{serial_filtro.strip().upper()}%"
+        cond_estado = "1=1"
+        hoja_activa = "TODOS"
+    if fila_filtro is not None:
+        cond_extra += " AND (datos_extra->>'fila_excel')::int = :fxl"
+        params["fxl"] = int(fila_filtro)
+        cond_estado = "1=1"
+        hoja_activa = "TODOS"
+
+    where_sql = f"planilla_id = :pid AND anulado_en IS NULL AND ({cond_estado}){cond_extra}"
+
+    rows = db.execute(
+        text(
+            "SELECT id, estado, fecha, numero_orden, codigo_barras, descripcion, cantidad, "
+            "id_equipo, serial, oficina, tecnico, fecha_despacho, observacion, "
+            "numero_orden_despacho, oficina_instalada, fecha_instalacion, etiqueta_color, datos_extra, "
+            "COUNT(*) OVER() AS _total_filas, "
+            "EXISTS(SELECT 1 FROM inventario_registros WHERE planilla_id = :pid AND estado = 'prestamo' AND anulado_en IS NULL) AS _tiene_prest "
+            f"FROM inventario_registros WHERE {where_sql} "
+            "ORDER BY id ASC LIMIT :lim OFFSET :off"
+        ),
+        params,
+    ).fetchall()
+
+    if rows:
+        total_filas = int(rows[0][18] or 0)
+        tiene_prest = bool(rows[0][19])
+        rows_data = [r[:18] for r in rows]
+    else:
+        total_filas = (
+            db.execute(text(f"SELECT COUNT(*) FROM inventario_registros WHERE {where_sql}"), params).scalar() or 0
+            if int(offset) > 0
+            else 0
+        )
+        tiene_prest = bool(
+            db.execute(
+                text(
+                    "SELECT EXISTS(SELECT 1 FROM inventario_registros "
+                    "WHERE planilla_id = :pid AND estado = 'prestamo' AND anulado_en IS NULL)"
+                ),
+                {"pid": planilla_id},
+            ).scalar()
+        )
+        rows_data = []
+
+    ruta_vivo = obtener_ruta_excel_vivo_objetivo(planilla_id)
+    arch_nombre = os.path.basename(ruta_vivo) if ruta_vivo else f"planilla_{planilla_id}.xlsx"
+
+    columnas = [
+        "FECHA", "DOCUMENTO", "CODIGO DE BARRAS", "DESCRIPCIÓN", "CANTIDAD",
+        "ID. EQUIPO", "SERIALES GSB", "OFICINA", "TECNICO", "FECHA DE SALIDA",
+        "OBSERVACION", "NUMERO DE ORDEN", "OFICINA INSTALADA", "FECHA DE INSTALACION",
+    ]
+    return {
+        "existe": True,
+        "archivo": arch_nombre,
+        "hojas": hojas,
+        "hojas_meta": {
+            "TODOS": {"vacia": False},
+            "INVENTARIO GENERAL": {"vacia": False},
+            "SALIDAS ": {"vacia": False},
+            "PRÉSTAMOS": {"vacia": not tiene_prest},
+        },
+        "hoja_activa": hoja_activa,
+        "hoja_vacia": False,
+        "columnas": columnas,
+        "total_filas": int(total_filas),
+        "limit": int(limit),
+        "offset": int(offset),
+        "filas": [_registro_a_fila_excel(r) for r in rows_data],
+        "mensaje": None,
+    }
+
+
+def buscar_en_app_desde_bd(
+    db: Any,
+    planilla_id: int,
+    hoja: Optional[str] = None,
+    serial: Optional[str] = None,
+    oficina: Optional[str] = None,
+    tecnico: Optional[str] = None,
+    fecha: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Búsqueda rápida sobre inventario_registros para planillas app-managed."""
+    from sqlalchemy import text
+
+    criterios = {
+        "serial": (serial or "").strip(),
+        "oficina": (oficina or "").strip(),
+        "tecnico": (tecnico or "").strip(),
+        "fecha": (fecha or "").strip(),
+    }
+    conds = ["planilla_id = :pid", "anulado_en IS NULL"]
+    params: Dict[str, Any] = {"pid": planilla_id}
+
+    if criterios["serial"]:
+        conds.append("(UPPER(COALESCE(serial,'')) LIKE :ser OR UPPER(COALESCE(id_equipo,'')) LIKE :ser OR UPPER(COALESCE(codigo_barras,'')) LIKE :ser)")
+        params["ser"] = f"%{criterios['serial'].upper()}%"
+    if criterios["oficina"]:
+        conds.append("(UPPER(COALESCE(oficina,'')) LIKE :ofic OR UPPER(COALESCE(oficina_instalada,'')) LIKE :ofic)")
+        params["ofic"] = f"%{criterios['oficina'].upper()}%"
+    if criterios["tecnico"]:
+        conds.append("UPPER(COALESCE(tecnico,'')) LIKE :tec")
+        params["tec"] = f"%{criterios['tecnico'].upper()}%"
+    if criterios["fecha"]:
+        conds.append("(CAST(fecha AS TEXT) LIKE :fec OR CAST(fecha_despacho AS TEXT) LIKE :fec)")
+        params["fec"] = f"%{criterios['fecha']}%"
+
+    sql = (
+        "SELECT id, estado, fecha, numero_orden, codigo_barras, descripcion, cantidad, "
+        "id_equipo, serial, oficina, tecnico, fecha_despacho, observacion, "
+        "numero_orden_despacho, oficina_instalada, fecha_instalacion, etiqueta_color, datos_extra "
+        f"FROM inventario_registros WHERE {' AND '.join(conds)} ORDER BY id ASC LIMIT 500"
+    )
+    rows = db.execute(text(sql), params).fetchall()
+    resultados = [_registro_a_fila_excel(r) for r in rows]
+    return {
+        "total_encontrados": len(resultados),
+        "hoja": hoja or "TODOS",
+        "criterios": criterios,
+        "resultados": resultados,
+    }
+
+
+def obtener_resumen_menu_app(db: Any, planilla_id: int) -> Dict[str, Any]:
+    """Calcula indicadores y tarjetas del Menú Lateral leyendo de inventario_registros (incluye Préstamos)."""
+    from sqlalchemy import text
+    from app.services.inventario_excel_sync import obtener_ruta_excel_vivo
+
+    rows = db.execute(
+        text(
+            "SELECT id, estado, fecha, numero_orden, descripcion, serial, "
+            "oficina, tecnico, fecha_despacho, oficina_instalada, fecha_instalacion, observacion "
+            "FROM inventario_registros "
+            "WHERE planilla_id = :pid AND anulado_en IS NULL "
+            "ORDER BY id ASC"
+        ),
+        {"pid": planilla_id},
+    ).fetchall()
+
+    ult_mov = db.execute(
+        text(
+            "SELECT MAX(fecha) FROM inventario_historial_movimientos WHERE planilla_id = :pid"
+        ),
+        {"pid": planilla_id},
+    ).scalar()
+
+    ruta_vivo = obtener_ruta_excel_vivo(planilla_id)
+    if ult_mov:
+        excel_act = ult_mov.strftime("%d/%m/%Y %H:%M")
+    elif ruta_vivo and os.path.exists(ruta_vivo):
+        excel_act = datetime.datetime.fromtimestamp(os.path.getmtime(ruta_vivo)).strftime("%d/%m/%Y %H:%M")
+    else:
+        excel_act = "--/--/---- --:--"
+
+    total_stock = 0
+    total_salidas = 0
+    instaladas = 0
+    pendientes = 0
+    total_prestamos = 0
+    ig_prods: Dict[str, Dict[str, Any]] = {}
+    compras_por_orden: Dict[str, Dict[str, Any]] = {}
+    tecnicos_pendientes: Dict[str, Dict[str, Any]] = {}
+    salidas_items: List[Dict[str, Any]] = []
+    prestamos_items: List[Dict[str, Any]] = []
+
+    for rid, est, f_comp, orden, desc, serial, ofic, tec, f_desp, ofic_inst, f_inst, obs in rows:
+        d_norm = re.sub(r"\s+", " ", (desc or "")).strip().upper() or "SIN DESCRIPCIÓN"
+        ser_u = (serial or "").strip().upper()
+        f_comp_str = f_comp.strftime("%Y-%m-%d") if f_comp else ""
+        f_desp_str = f_desp.strftime("%Y-%m-%d") if f_desp else ""
+        f_inst_str = f_inst.strftime("%Y-%m-%d") if f_inst else ""
+
+        orden_key = (orden or "").strip() or "SIN_ORDEN"
+        if orden_key not in compras_por_orden:
+            compras_por_orden[orden_key] = {"orden": orden_key, "fecha": f_comp_str, "unidades": 0}
+        compras_por_orden[orden_key]["unidades"] += 1
+
+        if est == "stock":
+            total_stock += 1
+            if d_norm not in ig_prods:
+                ig_prods[d_norm] = {"descripcion": d_norm, "unidades": 0, "con_serial": 0, "sin_serial": 0}
+            ig_prods[d_norm]["unidades"] += 1
+            if ser_u:
+                ig_prods[d_norm]["con_serial"] += 1
+            else:
+                ig_prods[d_norm]["sin_serial"] += 1
+
+        elif est in ("pendiente", "instalado"):
+            total_salidas += 1
+            if est == "instalado":
+                instaladas += 1
+            else:
+                pendientes += 1
+                tec_key = re.sub(r"\s+", " ", (tec or "")).strip().upper() or "SIN ASIGNAR"
+                if tec_key not in tecnicos_pendientes:
+                    tecnicos_pendientes[tec_key] = {
+                        "tecnico": tec_key.title(),
+                        "unidades": 0,
+                        "oficinas": set(),
+                        "equipos": [],
+                    }
+                tecnicos_pendientes[tec_key]["unidades"] += 1
+                if ofic:
+                    tecnicos_pendientes[tec_key]["oficinas"].add(ofic)
+                if len(tecnicos_pendientes[tec_key]["equipos"]) < 100:
+                    tecnicos_pendientes[tec_key]["equipos"].append({
+                        "descripcion": d_norm,
+                        "serial": ser_u,
+                        "oficina": ofic or "",
+                        "fecha_despacho": f_desp_str,
+                    })
+
+            if len(salidas_items) < 500:
+                salidas_items.append({
+                    "id": rid,
+                    "descripcion": d_norm,
+                    "serial": ser_u,
+                    "tecnico": tec or "",
+                    "oficina": ofic or "",
+                    "fecha_despacho": f_desp_str,
+                    "oficina_instalada": ofic_inst or "",
+                    "fecha_instalacion": f_inst_str,
+                    "estado": est,
+                })
+
+        elif est == "prestamo":
+            total_prestamos += 1
+            prestamos_items.append({
+                "id": rid,
+                "descripcion": d_norm,
+                "serial": ser_u,
+                "tecnico": tec or "",
+                "oficina": ofic or "",
+                "fecha_despacho": f_desp_str,
+                "observacion": obs or "",
+            })
+
+    tecnicos_lista = [
+        {
+            "tecnico": t["tecnico"],
+            "unidades": t["unidades"],
+            "oficinas": sorted(list(t["oficinas"])),
+            "equipos": t["equipos"],
+        }
+        for t in sorted(tecnicos_pendientes.values(), key=lambda x: -x["unidades"])
+    ]
+    total_compras = sum(c["unidades"] for c in compras_por_orden.values())
+    compras_lista = sorted(compras_por_orden.values(), key=lambda x: -x["unidades"])
+    prods_lista = sorted(ig_prods.values(), key=lambda x: -x["unidades"])
+
+    tiene_prestamos = total_prestamos > 0
+    return {
+        "encontrado": True,
+        "indicadores": {
+            "unidades_bodega": total_stock,
+            "salidas_totales": total_salidas,
+            "pendientes_instalar": pendientes,
+            "prestamos": total_prestamos,
+            "excel_actualizado": excel_act,
+        },
+        "tarjetas": {
+            "cantidad_total": {
+                "disponible": True,
+                "titulo": "Cantidad total",
+                "numero": f"{total_stock} uds en bodega",
+                "subtitulo": f"{len(prods_lista)} productos con stock en bodega",
+                "total_productos": len(prods_lista),
+                "total_unidades": total_stock,
+                "items": prods_lista,
+            },
+            "salidas": {
+                "disponible": True,
+                "titulo": "Salidas",
+                "numero": f"{total_salidas} despachos",
+                "subtitulo": f"{pendientes} pendientes de instalación",
+                "resumen_estados": {
+                    "total": total_salidas,
+                    "instaladas": instaladas,
+                    "pendientes": pendientes,
+                },
+                "items": salidas_items,
+            },
+            "equipos_tecnicos": {
+                "disponible": True,
+                "titulo": "Equipos en técnicos",
+                "numero": f"{len(tecnicos_lista)} técnicos activos",
+                "subtitulo": f"{pendientes} unidades en manos de técnicos",
+                "total_tecnicos": len(tecnicos_lista),
+                "total_unidades": pendientes,
+                "items": tecnicos_lista,
+            },
+            "prestamos": {
+                "disponible": tiene_prestamos,
+                "titulo": "Préstamos",
+                "numero": f"{total_prestamos} uds prestadas",
+                "subtitulo": (
+                    f"{total_prestamos} equipos en calidad de préstamo"
+                    if tiene_prestamos
+                    else "Sin préstamos registrados en el inventario"
+                ),
+                "total_unidades": total_prestamos,
+                "items": prestamos_items,
+            },
+            "compras": {
+                "disponible": True,
+                "titulo": "Compras recibidas",
+                "numero": f"{total_compras:,} unidades".replace(",", "."),
+                "subtitulo": "Ingresos por compras registradas",
+                "total_unidades": total_compras,
+                "items": compras_lista,
+            },
+        },
+    }
 
 
 # =============================================================================

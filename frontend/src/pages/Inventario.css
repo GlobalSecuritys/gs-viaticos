@@ -1558,3 +1558,283 @@
   from { opacity: 0; transform: translateX(-50%) translateY(16px); }
   to   { opacity: 1; transform: translateX(-50%) translateY(0); }
 }
+
+/* ── Dropdown [Excel ▾], Dashboard btn, Sync chip, Badges adicionales ── */
+.sgc-inv-dropdown-wrap {
+  position: relative;
+  display: inline-block;
+}
+
+.sgc-inv-dropdown-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 240px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 12px;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14);
+  padding: 6px;
+  z-index: 250;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: fadeIn 0.15s ease;
+}
+
+.sgc-inv-dropdown-item {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  padding: 9px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #1e293b;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.sgc-inv-dropdown-item:hover:not(:disabled) {
+  background: #f1f5f9;
+}
+
+.sgc-inv-dropdown-item:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.sgc-inv-dropdown-item--highlight {
+  color: #1d4ed8;
+}
+.sgc-inv-dropdown-item--highlight:hover:not(:disabled) {
+  background: #eff6ff;
+}
+
+.sgc-inv-dropdown-item--danger {
+  color: #b91c1c;
+}
+.sgc-inv-dropdown-item--danger:hover:not(:disabled) {
+  background: #fef2f2;
+}
+
+.sgc-inv-dropdown-sep {
+  height: 1px;
+  background: #e2e8f0;
+  margin: 4px 6px;
+}
+
+.sgc-inv-btn-accion--dashboard {
+  background: #f5f3ff !important;
+  border-color: #c4b5fd !important;
+  color: #5b21b6 !important;
+}
+.sgc-inv-btn-accion--dashboard:hover {
+  background: #ede9fe !important;
+  border-color: #8b5cf6 !important;
+}
+
+.sgc-inv-btn-accion--subir {
+  background: #eff6ff !important;
+  border-color: #93c5fd !important;
+  color: #1d4ed8 !important;
+  font-weight: 700 !important;
+}
+.sgc-inv-btn-accion--subir:hover {
+  background: #dbeafe !important;
+  border-color: #3b82f6 !important;
+}
+
+/* ── Texto fijo de última actualización (sin polling) ── */
+.sgc-inv-sync-fijo {
+  font-size: 12px;
+  color: #64748b;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* ── Barra liviana de búsqueda / estado / límite en servidor ── */
+.sgc-inv-servidor-filtros {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+}
+
+.sgc-inv-servidor-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 280px;
+  min-width: 240px;
+}
+
+.sgc-inv-servidor-selects {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sgc-inv-servidor-lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #475569;
+}
+
+.sgc-inv-select-sm {
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  font-size: 12.5px;
+  color: #0f172a;
+}
+
+/* ── Tabla liviana + indicador pequeño de estado ── */
+.sgc-inv-tabla--simple tbody tr:hover {
+  background: #f8fafc;
+}
+
+.sgc-inv-estado-ind {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+  white-space: nowrap;
+}
+
+.sgc-inv-estado-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.sgc-inv-estado-ind--bodega .sgc-inv-estado-dot {
+  background: #2563eb;
+}
+.sgc-inv-estado-ind--salida .sgc-inv-estado-dot {
+  background: #16a34a;
+}
+.sgc-inv-estado-ind--prestamo .sgc-inv-estado-dot {
+  background: #7c3aed;
+}
+
+/* ── Paginación de servidor ── */
+.sgc-inv-paginacion {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 8px 4px;
+}
+
+.sgc-inv-paginacion-info {
+  font-size: 12.5px;
+  color: #475569;
+}
+
+.sgc-inv-paginacion-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ── Banner cuando se entra desde alerta del Dashboard ── */
+.sgc-inv-alerta-filtro-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  background: #eff6ff;
+  border: 1px solid #93c5fd;
+  border-radius: 10px;
+  color: #1e3a8a;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* ── Modal confirmar reversión ── */
+.sgc-inv-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.52);
+  backdrop-filter: blur(2px);
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.sgc-inv-modal-confirm {
+  background: #ffffff;
+  border-radius: 14px;
+  max-width: 460px;
+  width: 100%;
+  padding: 24px;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.28);
+}
+
+.sgc-inv-modal-confirm h3 {
+  margin: 0 0 10px;
+  font-size: 17px;
+  font-weight: 800;
+  color: #0f172a;
+}
+
+.sgc-inv-modal-confirm p {
+  margin: 0 0 14px;
+  font-size: 13.5px;
+  color: #475569;
+  line-height: 1.5;
+}
+
+.sgc-inv-modal-confirm-info {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 12px 14px;
+  font-size: 13px;
+  color: #334155;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 18px;
+}
+
+.sgc-inv-modal-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.sgc-inv-btn--danger {
+  background: #dc2626;
+  color: #ffffff;
+  border-color: #dc2626;
+}
+.sgc-inv-btn--danger:hover:not(:disabled) {
+  background: #b91c1c;
+}

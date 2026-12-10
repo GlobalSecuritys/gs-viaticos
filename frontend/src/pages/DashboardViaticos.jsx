@@ -58,6 +58,7 @@ export default function DashboardViaticos() {
 
     const [data, setData] = useState(null);
     const [cargando, setCargando] = useState(true);
+    const [generandoPdf, setGenerandoPdf] = useState(false);
     const [error, setError] = useState('');
     const [periodo, setPeriodo] = useState('historico');
     const [sidebarAbierto, setSidebarAbierto] = useState(false);
@@ -86,6 +87,24 @@ export default function DashboardViaticos() {
         if (user?.rol === 'superadmin') cargar();
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
+
+    async function handleDescargarPdf() {
+        if (!data || !vista || generandoPdf) return;
+        setGenerandoPdf(true);
+        try {
+            const { generarPdfInformeViaticos } = await import('../utils/pdfInformeViaticos');
+            generarPdfInformeViaticos({
+                data,
+                vista,
+                periodo,
+                generadoPor: user?.nombre || 'Super Administrador',
+            });
+        } catch (err) {
+            setError(err?.message || 'No se pudo generar el informe PDF.');
+        } finally {
+            setGenerandoPdf(false);
+        }
+    }
 
     const vista = useMemo(() => construirVista(data, periodo), [data, periodo]);
 
@@ -191,6 +210,14 @@ export default function DashboardViaticos() {
                             )}
                             <button type="button" className="dv-btn-actualizar" onClick={cargar} disabled={cargando}>
                                 {cargando ? 'Cargando…' : '↻ Actualizar'}
+                            </button>
+                            <button
+                                type="button"
+                                className="dv-btn-actualizar"
+                                onClick={handleDescargarPdf}
+                                disabled={!vista || cargando || generandoPdf}
+                            >
+                                {generandoPdf ? 'Generando PDF…' : '📄 Descargar informe PDF'}
                             </button>
                         </div>
                     </div>

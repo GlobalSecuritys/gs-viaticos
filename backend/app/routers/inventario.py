@@ -8,11 +8,14 @@ El kardex (inventario_movimientos) es la única fuente de verdad:
   * No se permite stock negativo en ninguna salida; el cálculo se realiza en transacción atómica.
 """
 
+import os
 import re
-from datetime import datetime
+from datetime import date, datetime
 from typing import Annotated, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
 from sqlalchemy import case, distinct, func, or_, select, text
 from sqlalchemy.orm import Session, selectinload
 
@@ -56,15 +59,32 @@ from app.services.inventario_duplicados import buscar_duplicados
 from app.services.inventario_excel import (
     PLANILLA_PILOTO_EXCEL,
     PLANILLA_COMWARE_ID,
+    buscar_en_app_desde_bd,
     buscar_en_excel,
     calcular_resumen_comware,
+    obtener_datos_app_desde_bd,
     obtener_datos_inventario_excel,
     obtener_detalle_tecnico_mantenimiento,
     obtener_resumen_mantenimiento,
     obtener_resumen_menu,
+    obtener_resumen_menu_app,
     obtener_tecnicos_mantenimiento,
     obtener_vista_mantenimiento,
+    resolver_ruta_excel,
 )
+from app.services.inventario_excel_sync import (
+    obtener_estado_sincronizacion,
+    obtener_o_generar_excel_vivo_bajo_demanda,
+    regenerar_excel_planilla,
+)
+from app.services.inventario_excel_carga import (
+    aplicar_excel_planilla,
+    listar_cargas_planilla,
+    previsualizar_excel_planilla,
+    revertir_ultima_carga,
+)
+from app.services.inventario_dashboard import obtener_dashboard_planilla
+from app.services.inventario_locks import invalidar_caches_planilla
 from app.services.inventario_lectura_inteligente import (
     obtener_lectura_inteligente_mantenimiento,
 )
@@ -178,10 +198,10 @@ def _obtener_item_o_404(db: Session, item_id: int, for_update: bool = False) -> 
 
 
 def _conteo_planilla(db: Session, planilla_id: int) -> tuple[int, int]:
-    """Retorna (total_items, total_unidades) para una planilla calculando desde el kardex."""
+    """Retorna (total_items, total_unidades) para una planilla calculando desde BD o kardex."""
 
-    # ── RTC – Comware: leer de inventario_registros (fuente='app') ───────────
-    if planilla_id == PLANILLA_COMWARE_ID:
+    pl = db.get(InventarioPlanilla, planilla_id)
+    if planilla_id == PLANILLA_COMWARE_ID or (pl and getattr(pl, "fuente", "excel") == "app"):
         stock = db.execute(
             text(
                 "SELECT COUNT(*) FROM inventario_registros "
@@ -367,6 +387,9 @@ def listar_planillas(
                 nombre=p.nombre,
                 descripcion=p.descripcion,
                 orden=p.orden,
+                fuente=getattr(p, "fuente", "excel") or "excel",
+                color_hex=getattr(p, "color_hex", None),
+                excel_sync=bool(getattr(p, "excel_sync", False)),
                 activa=p.activa,
                 creado_en=p.creado_en,
                 total_items=n_items,
@@ -402,8 +425,10 @@ def resumen_menu_lateral(
 ):
     """Retorna los indicadores y tarjetas de acceso para el menú lateral (drawer) de la planilla."""
     pl = db.get(InventarioPlanilla, planilla_id)
-    nombre_pl = pl.nombre if pl else None
+    if pl and getattr(pl, "fuente", "excel") == "app":
+        return obtener_resumen_menu_app(db, planilla_id=planilla_id)
 
+    nombre_pl = pl.nombre if pl else None
     datos = obtener_resumen_menu(planilla_id=planilla_id, planilla_nombre=nombre_pl, forzar=forzar)
     if not datos.get("encontrado"):
         raise HTTPException(
@@ -884,19 +909,35 @@ def leer_excel_inventario(
     current_user: LectorIN,
     db: DB,
     hoja: Optional[str] = Query(None, description="Nombre de la hoja a consultar"),
-    limit: int = Query(1500, ge=1, le=5000),
+    limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     planilla_id: Optional[int] = Query(None, description="ID de la planilla activa"),
     planilla_nombre: Optional[str] = Query(None, description="Nombre de la planilla activa"),
     archivo: Optional[str] = Query(None, description="Nombre de archivo específico"),
     forzar: bool = Query(False, description="Forzar recarga en memoria"),
+    serial_filtro: Optional[str] = Query(None, description="Filtro directo por serial"),
+    fila_filtro: Optional[int] = Query(None, description="Filtro por fila de Excel"),
+    q: Optional[str] = Query(None, description="Búsqueda simple en servidor (serial, descripción, técnico)"),
+    estado: Optional[str] = Query(None, description="Filtro de estado en servidor (todos, bodega, salida, prestamo)"),
 ):
-    """Retorna las hojas y filas del archivo Excel correspondiente a la planilla desde backend/data/migracion_inventario/."""
+    """Retorna una página (50/100 filas) del Excel o de inventario_registros si es app-managed."""
     nombre_pl = planilla_nombre
-    if planilla_id and not nombre_pl:
-        pl = db.get(InventarioPlanilla, planilla_id)
-        if pl:
-            nombre_pl = pl.nombre
+    pl = db.get(InventarioPlanilla, planilla_id) if planilla_id else None
+    if pl and not nombre_pl:
+        nombre_pl = pl.nombre
+
+    if pl and getattr(pl, "fuente", "excel") == "app" and not archivo:
+        return obtener_datos_app_desde_bd(
+            db,
+            planilla_id=pl.id,
+            hoja=hoja,
+            limit=limit,
+            offset=offset,
+            serial_filtro=serial_filtro,
+            fila_filtro=fila_filtro,
+            q=q,
+            estado=estado,
+        )
 
     datos = obtener_datos_inventario_excel(
         planilla_id=planilla_id,
@@ -906,6 +947,8 @@ def leer_excel_inventario(
         limit=limit,
         offset=offset,
         forzar_recarga=forzar,
+        q=q,
+        estado=estado,
     )
     return datos
 
@@ -925,10 +968,20 @@ def buscar_en_excel_endpoint(
 ):
     """Busca en el archivo Excel de la planilla activa por serial, oficina, técnico o fecha."""
     nombre_pl = planilla_nombre
-    if planilla_id and not nombre_pl:
-        pl = db.get(InventarioPlanilla, planilla_id)
-        if pl:
-            nombre_pl = pl.nombre
+    pl = db.get(InventarioPlanilla, planilla_id) if planilla_id else None
+    if pl and not nombre_pl:
+        nombre_pl = pl.nombre
+
+    if pl and getattr(pl, "fuente", "excel") == "app" and not archivo:
+        return buscar_en_app_desde_bd(
+            db,
+            planilla_id=pl.id,
+            hoja=hoja,
+            serial=serial,
+            oficina=oficina,
+            tecnico=tecnico,
+            fecha=fecha,
+        )
 
     return buscar_en_excel(
         hoja=hoja,
@@ -1140,6 +1193,7 @@ def endpoint_entrada(planilla_id: int, datos: EntradaCreate, db: DB, current_use
     try:
         registros, resumen = registrar_entrada(db, planilla_id, datos, current_user.id)
         db.commit()
+        invalidar_caches_planilla(planilla_id)
         from app.schemas.inventario_comware import RegistroResponse
         return OperacionResponse(
             ok=True,
@@ -1164,6 +1218,7 @@ def endpoint_salida(planilla_id: int, datos: SalidaCreate, db: DB, current_user:
     try:
         registros, resumen = registrar_salida(db, planilla_id, datos, current_user.id)
         db.commit()
+        invalidar_caches_planilla(planilla_id)
         from app.schemas.inventario_comware import RegistroResponse
         return OperacionResponse(
             ok=True,
@@ -1188,6 +1243,7 @@ def endpoint_instalar(planilla_id: int, datos: InstalacionCreate, db: DB, curren
     try:
         registros, resumen = registrar_instalacion(db, planilla_id, datos, current_user.id)
         db.commit()
+        invalidar_caches_planilla(planilla_id)
         from app.schemas.inventario_comware import RegistroResponse
         return OperacionResponse(
             ok=True,
@@ -1217,6 +1273,7 @@ def endpoint_devolver(
     try:
         reg, resumen = devolver_a_bodega(db, planilla_id, registro_id, datos.motivo, current_user.id)
         db.commit()
+        invalidar_caches_planilla(planilla_id)
         from app.schemas.inventario_comware import RegistroResponse
         return OperacionResponse(
             ok=True,
@@ -1246,6 +1303,7 @@ def endpoint_anular(
     try:
         reg, resumen = anular_entrada(db, planilla_id, registro_id, datos.motivo, current_user.id)
         db.commit()
+        invalidar_caches_planilla(planilla_id)
         from app.schemas.inventario_comware import RegistroResponse
         return OperacionResponse(
             ok=True,
@@ -1300,3 +1358,159 @@ def endpoint_movimientos(
         for r in rows
     ]
     return {"total": total, "page": page, "page_size": page_size, "movimientos": movimientos}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EXCEL VIVO: ESTADO, DESCARGA Y REGENERACIÓN
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/planillas/{planilla_id}/excel/estado")
+def estado_sincronizacion_excel(planilla_id: int, current_user: LectorIN):
+    """Retorna el estado de sincronización del Excel vivo de la planilla."""
+    return obtener_estado_sincronizacion(planilla_id)
+
+
+@router.get("/planillas/{planilla_id}/excel/descargar")
+def descargar_excel_planilla(planilla_id: int, db: DB, current_user: LectorIN):
+    """Descarga el Excel actualizado bajo demanda: regenera solo si hubo movimientos desde la última descarga."""
+    pl = db.get(InventarioPlanilla, planilla_id)
+    if not pl:
+        raise HTTPException(status_code=404, detail="Planilla no encontrada.")
+
+    regenerado = False
+    if getattr(pl, "fuente", "excel") == "app":
+        ruta, regenerado = obtener_o_generar_excel_vivo_bajo_demanda(db, planilla_id)
+    else:
+        ruta, _ = resolver_ruta_excel(planilla_id=planilla_id, planilla_nombre=pl.nombre)
+
+    if not ruta or not os.path.exists(ruta):
+        raise HTTPException(
+            status_code=404,
+            detail=f"No se encontró un archivo Excel disponible para '{pl.nombre}'.",
+        )
+
+    return FileResponse(
+        path=ruta,
+        filename=os.path.basename(ruta),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "X-Excel-Regenerado": "true" if regenerado else "false",
+            "Access-Control-Expose-Headers": "X-Excel-Regenerado",
+        },
+    )
+
+
+@router.post("/planillas/{planilla_id}/excel/regenerar")
+def regenerar_excel_endpoint(planilla_id: int, current_user: AdminIN):
+    """Regenera manualmente el Excel vivo de la planilla app-managed. AdminIN requerido."""
+    return regenerar_excel_planilla(planilla_id, "regeneracion_manual")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# CARGA / REEMPLAZO MASIVO Y REVERSIÓN DE EXCEL POR PLANILLA
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class AplicarExcelRequest(BaseModel):
+    token: str
+
+
+@router.post("/planillas/{planilla_id}/excel/previsualizar")
+async def previsualizar_excel_endpoint(
+    planilla_id: int,
+    db: DB,
+    current_user: AdminIN,
+    file: UploadFile = File(...),
+):
+    """Valida estructura, calcula resumen/diffs/advertencias y guarda token por 15 min sin tocar inventario."""
+    contenido = await file.read()
+    return previsualizar_excel_planilla(
+        db=db,
+        planilla_id=planilla_id,
+        contenido_bytes=contenido,
+        nombre_archivo=file.filename or "archivo.xlsx",
+        usuario_id=current_user.id,
+    )
+
+
+@router.post("/planillas/{planilla_id}/excel/aplicar")
+def aplicar_excel_endpoint(
+    planilla_id: int,
+    body: AplicarExcelRequest,
+    db: DB,
+    current_user: AdminIN,
+):
+    """Reemplaza el inventario de la planilla usando el token de vista previa con respaldo previo."""
+    res = aplicar_excel_planilla(
+        db=db,
+        planilla_id=planilla_id,
+        token=body.token,
+        usuario_id=current_user.id,
+        usuario_nombre=current_user.nombre,
+    )
+    registrar_auditoria(
+        db,
+        actor=current_user,
+        usuario_objetivo=None,
+        accion="INVENTARIO_CARGAR_EXCEL",
+        detalle=res["mensaje"] + f" (Planilla id={planilla_id}, archivo={res['nombre_archivo']})",
+        resultado="exitoso",
+    )
+    return res
+
+
+@router.post("/planillas/{planilla_id}/excel/revertir")
+def revertir_excel_endpoint(
+    planilla_id: int,
+    db: DB,
+    current_user: AdminIN,
+):
+    """Revierte la última carga aplicada de la planilla restaurando BD y Excel anterior."""
+    res = revertir_ultima_carga(db=db, planilla_id=planilla_id, usuario_id=current_user.id)
+    registrar_auditoria(
+        db,
+        actor=current_user,
+        usuario_objetivo=None,
+        accion="INVENTARIO_REVERTIR_EXCEL",
+        detalle=res["mensaje"] + f" (Planilla id={planilla_id})",
+        resultado="exitoso",
+    )
+    return res
+
+
+@router.get("/planillas/{planilla_id}/excel/cargas")
+def listar_cargas_excel_endpoint(
+    planilla_id: int,
+    db: DB,
+    current_user: LectorIN,
+):
+    """Historial de cargas de Excel realizadas en la planilla (sin exponer blobs pesados)."""
+    return listar_cargas_planilla(db=db, planilla_id=planilla_id)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# DASHBOARD INDEPENDIENTE POR PLANILLA
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/planillas/{planilla_id}/dashboard")
+def dashboard_planilla_endpoint(
+    planilla_id: int,
+    db: DB,
+    current_user: LectorIN,
+    desde: Optional[date] = Query(None, description="Fecha inicial YYYY-MM-DD"),
+    hasta: Optional[date] = Query(None, description="Fecha final YYYY-MM-DD"),
+    producto: Optional[str] = Query(None),
+    tecnico: Optional[str] = Query(None),
+    oficina: Optional[str] = Query(None),
+    forzar: bool = Query(False),
+):
+    """Dashboard analítico aislado e independiente para cada planilla."""
+    return obtener_dashboard_planilla(
+        db=db,
+        planilla_id=planilla_id,
+        desde=desde,
+        hasta=hasta,
+        producto=producto,
+        tecnico=tecnico,
+        oficina=oficina,
+        forzar=forzar,
+    )
