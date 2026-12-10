@@ -913,7 +913,7 @@ def obtener_resumen_menu(
                 "disponible": True,
                 "titulo": "Salidas",
                 "numero": f"{total_salidas} despachos",
-                "subtitulo": f"{pendientes} pendientes de instalación",
+                "subtitulo": f"{total_salidas} salieron de bodega",
                 "resumen_estados": {
                     "total": total_salidas,
                     "instaladas": instaladas,
@@ -925,7 +925,7 @@ def obtener_resumen_menu(
                 "disponible": True,
                 "titulo": "Equipos en técnicos",
                 "numero": f"{len(tecnicos_lista)} técnicos activos",
-                "subtitulo": f"{pendientes} unidades en manos de técnicos",
+                "subtitulo": f"{pendientes} unidades en técnicos",
                 "total_tecnicos": len(tecnicos_lista),
                 "total_unidades": pendientes,
                 "items": tecnicos_lista,
@@ -966,7 +966,7 @@ def _registro_a_fila_excel(r: Any) -> Dict[str, Any]:
     fila_xl = extra.get("fila_excel") if isinstance(extra, dict) else None
     return {
         "_id": rid,
-        "_estado": estado,
+        "_estado": "salida" if estado in ("pendiente", "instalado") else estado,  # toda salida es "Salida"
         "_etiqueta_color": color_tag or "",
         "_fila_excel": fila_xl,
         "FECHA": fecha.strftime("%Y-%m-%d") if fecha else "",
@@ -1026,10 +1026,6 @@ def obtener_datos_app_desde_bd(
             cond_estado = "estado = 'stock'"
         elif est_norm in ("salida", "salidas"):
             cond_estado = "estado IN ('pendiente', 'instalado')"
-        elif est_norm == "pendiente":
-            cond_estado = "estado = 'pendiente'"
-        elif est_norm == "instalado":
-            cond_estado = "estado = 'instalado'"
         elif est_norm in ("prestamo", "préstamo"):
             cond_estado = "estado = 'prestamo'"
 
@@ -1098,8 +1094,10 @@ def obtener_datos_app_desde_bd(
     filtros_estado = [
         {"valor": "todos", "etiqueta": "Todos", "cantidad": total_pl},
         {"valor": "bodega", "etiqueta": "Bodega", "cantidad": por_estado.get("stock", 0)},
-        {"valor": "pendiente", "etiqueta": "Salidas pendientes", "cantidad": por_estado.get("pendiente", 0)},
-        {"valor": "instalado", "etiqueta": "Salidas instaladas", "cantidad": por_estado.get("instalado", 0)},
+        # REGLA FIJA DE COMWARE: toda salida (verde) salió de bodega. Solo cuatro filtros:
+        # Todos / Bodega / Salidas / Préstamos.
+        {"valor": "salida", "etiqueta": "Salidas",
+         "cantidad": por_estado.get("pendiente", 0) + por_estado.get("instalado", 0)},
         {"valor": "prestamo", "etiqueta": "Préstamos", "cantidad": por_estado.get("prestamo", 0)},
     ]
 
@@ -1180,6 +1178,7 @@ def obtener_resumen_menu_app(db: Any, planilla_id: int) -> Dict[str, Any]:
     """Calcula indicadores y tarjetas del Menú Lateral leyendo de inventario_registros (incluye Préstamos)."""
     from sqlalchemy import text
     from app.services.inventario_excel_sync import obtener_ruta_excel_vivo
+    from app.services.hora_bogota import fmt_bogota
 
     rows = db.execute(
         text(
@@ -1201,7 +1200,7 @@ def obtener_resumen_menu_app(db: Any, planilla_id: int) -> Dict[str, Any]:
 
     ruta_vivo = obtener_ruta_excel_vivo(planilla_id)
     if ult_mov:
-        excel_act = ult_mov.strftime("%d/%m/%Y %H:%M")
+        excel_act = fmt_bogota(ult_mov)  # BD en UTC -> hora de Bogotá
     elif ruta_vivo and os.path.exists(ruta_vivo):
         excel_act = datetime.datetime.fromtimestamp(os.path.getmtime(ruta_vivo)).strftime("%d/%m/%Y %H:%M")
     else:
@@ -1209,12 +1208,10 @@ def obtener_resumen_menu_app(db: Any, planilla_id: int) -> Dict[str, Any]:
 
     total_stock = 0
     total_salidas = 0
-    instaladas = 0
-    pendientes = 0
     total_prestamos = 0
     ig_prods: Dict[str, Dict[str, Any]] = {}
     compras_por_orden: Dict[str, Dict[str, Any]] = {}
-    tecnicos_pendientes: Dict[str, Dict[str, Any]] = {}
+    tecnicos_salidas: Dict[str, Dict[str, Any]] = {}
     salidas_items: List[Dict[str, Any]] = []
     prestamos_items: List[Dict[str, Any]] = []
 
@@ -1241,29 +1238,26 @@ def obtener_resumen_menu_app(db: Any, planilla_id: int) -> Dict[str, Any]:
                 ig_prods[d_norm]["sin_serial"] += 1
 
         elif est in ("pendiente", "instalado"):
+            # Regla fija: toda salida (verde) salió de bodega; no hay subdivisión.
             total_salidas += 1
-            if est == "instalado":
-                instaladas += 1
-            else:
-                pendientes += 1
-                tec_key = re.sub(r"\s+", " ", (tec or "")).strip().upper() or "SIN ASIGNAR"
-                if tec_key not in tecnicos_pendientes:
-                    tecnicos_pendientes[tec_key] = {
-                        "tecnico": tec_key.title(),
-                        "unidades": 0,
-                        "oficinas": set(),
-                        "equipos": [],
-                    }
-                tecnicos_pendientes[tec_key]["unidades"] += 1
-                if ofic:
-                    tecnicos_pendientes[tec_key]["oficinas"].add(ofic)
-                if len(tecnicos_pendientes[tec_key]["equipos"]) < 100:
-                    tecnicos_pendientes[tec_key]["equipos"].append({
-                        "descripcion": d_norm,
-                        "serial": ser_u,
-                        "oficina": ofic or "",
-                        "fecha_despacho": f_desp_str,
-                    })
+            tec_key = re.sub(r"\s+", " ", (tec or "")).strip().upper() or "SIN ASIGNAR"
+            if tec_key not in tecnicos_salidas:
+                tecnicos_salidas[tec_key] = {
+                    "tecnico": tec_key.title(),
+                    "unidades": 0,
+                    "oficinas": set(),
+                    "equipos": [],
+                }
+            tecnicos_salidas[tec_key]["unidades"] += 1
+            if ofic:
+                tecnicos_salidas[tec_key]["oficinas"].add(ofic)
+            if len(tecnicos_salidas[tec_key]["equipos"]) < 100:
+                tecnicos_salidas[tec_key]["equipos"].append({
+                    "descripcion": d_norm,
+                    "serial": ser_u,
+                    "oficina": ofic or "",
+                    "fecha_despacho": f_desp_str,
+                })
 
             if len(salidas_items) < 500:
                 salidas_items.append({
@@ -1275,7 +1269,7 @@ def obtener_resumen_menu_app(db: Any, planilla_id: int) -> Dict[str, Any]:
                     "fecha_despacho": f_desp_str,
                     "oficina_instalada": ofic_inst or "",
                     "fecha_instalacion": f_inst_str,
-                    "estado": est,
+                    "estado": "salida",
                 })
 
         elif est == "prestamo":
@@ -1297,7 +1291,7 @@ def obtener_resumen_menu_app(db: Any, planilla_id: int) -> Dict[str, Any]:
             "oficinas": sorted(list(t["oficinas"])),
             "equipos": t["equipos"],
         }
-        for t in sorted(tecnicos_pendientes.values(), key=lambda x: -x["unidades"])
+        for t in sorted(tecnicos_salidas.values(), key=lambda x: -x["unidades"])
     ]
     total_compras = sum(c["unidades"] for c in compras_por_orden.values())
     compras_lista = sorted(compras_por_orden.values(), key=lambda x: -x["unidades"])
@@ -1307,9 +1301,9 @@ def obtener_resumen_menu_app(db: Any, planilla_id: int) -> Dict[str, Any]:
     return {
         "encontrado": True,
         "indicadores": {
+            "total_equipos": total_stock + total_salidas + total_prestamos,
             "unidades_bodega": total_stock,
             "salidas_totales": total_salidas,
-            "pendientes_instalar": pendientes,
             "prestamos": total_prestamos,
             "excel_actualizado": excel_act,
         },
@@ -1327,21 +1321,17 @@ def obtener_resumen_menu_app(db: Any, planilla_id: int) -> Dict[str, Any]:
                 "disponible": True,
                 "titulo": "Salidas",
                 "numero": f"{total_salidas} despachos",
-                "subtitulo": f"{pendientes} pendientes de instalación",
-                "resumen_estados": {
-                    "total": total_salidas,
-                    "instaladas": instaladas,
-                    "pendientes": pendientes,
-                },
+                "subtitulo": f"{total_salidas} salieron de bodega",
+                "resumen_estados": {"total": total_salidas},
                 "items": salidas_items,
             },
             "equipos_tecnicos": {
                 "disponible": True,
-                "titulo": "Equipos en técnicos",
-                "numero": f"{len(tecnicos_lista)} técnicos activos",
-                "subtitulo": f"{pendientes} unidades en manos de técnicos",
+                "titulo": "Salidas por técnico",
+                "numero": f"{len(tecnicos_lista)} técnicos",
+                "subtitulo": f"{total_salidas} salidas",
                 "total_tecnicos": len(tecnicos_lista),
-                "total_unidades": pendientes,
+                "total_unidades": total_salidas,
                 "items": tecnicos_lista,
             },
             "prestamos": {

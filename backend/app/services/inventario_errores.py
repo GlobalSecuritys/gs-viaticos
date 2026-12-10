@@ -8,7 +8,10 @@ correcciones: esas las deciden el equipo de inventario y la gerencia.
 Reglas del inventario:
   - Los huecos del consecutivo GSB son normales (no son error).
   - Todo equipo debe tener serial GSB, salvo cable UTP, gabinetes y contactos
-    magnéticos.
+    magnéticos (productos de excepción).
+  - Los productos de excepción no llevan referencia, serial, ID, técnico, oficina
+    ni documento: salir de bodega sin esos datos NO es error. Ninguna regla que
+    exija esos datos se les aplica (E01, E02, E03, E05, E11).
 
 Cada fila de entrada es un dict con (todas opcionales salvo fila_excel/estado):
   registro_id, fila_excel, hoja, estado, fecha, numero_orden, descripcion,
@@ -36,7 +39,8 @@ CATALOGO: List[Tuple[str, str, str, str]] = [
     ("E04", "ID de equipo dañado (perdió dígitos)", "Alta",
      "ID. EQUIPO largo que Excel guardó como número: quedó con ceros al final o en notación científica y perdió dígitos."),
     ("E05", "Salida sin datos de despacho completos", "Alta",
-     "Salida a la que le falta la oficina de destino, el técnico o la fecha de salida."),
+     "Salida a la que le falta la oficina de destino, el técnico o la fecha de salida "
+     "(no aplica a cable UTP, gabinetes ni contactos magnéticos)."),
     ("E06", "Fecha de salida anterior a la fecha de ingreso", "Alta",
      "La FECHA DE SALIDA es anterior a la FECHA de ingreso del equipo."),
     ("E07", "Fecha de instalación anterior a la fecha de salida", "Alta",
@@ -48,7 +52,7 @@ CATALOGO: List[Tuple[str, str, str, str]] = [
     ("E10", "Variantes de nombre de técnico u oficina", "Media",
      "Un mismo técnico u oficina aparece escrito de varias formas."),
     ("E11", "Fila sin documento", "Baja",
-     "La fila no tiene DOCUMENTO (orden de compra o factura)."),
+     "La fila no tiene DOCUMENTO (orden de compra o factura); no aplica a cable UTP, gabinetes ni contactos magnéticos."),
     ("E12", "Fila sin color reconocido", "Media",
      "La fila no tiene un color reconocido (bodega, salida, préstamo o cyan); se contó como bodega."),
     ("E13", "Salida marcada como devolución", "Alta",
@@ -63,7 +67,13 @@ GRAVEDADES = ("Alta", "Media", "Baja")
 _INFO = {c[0]: c for c in CATALOGO}
 
 _EXCEPCIONES_SERIAL = ("CABLE UTP", "CARRETA DE CABLE", "GABINETE", "CONTACTO MAGNETICO")
-_ESTADOS_SALIDA = ("pendiente", "instalado")
+_ESTADOS_SALIDA = ("pendiente", "instalado")  # valores internos; los dos son "Salida"
+
+
+def es_producto_excepcion(descripcion: Optional[str]) -> bool:
+    """Cable UTP, carreta de cable, gabinetes y contactos magnéticos."""
+    d = _sin_tildes(descripcion or "")
+    return any(x in d for x in _EXCEPCIONES_SERIAL)
 _RE_MODELO = re.compile(r"[A-Z0-9]+(?:-[A-Z0-9]+)+")
 # DOCUMENTO con forma de fecha: aaaa-mm-dd, aaaa/mm/dd, mezclas (2026-10/20) o año mal escrito (0226-10-20)
 _RE_DOC_FECHA = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}$")
@@ -218,13 +228,18 @@ def detectar_errores(filas: List[Dict[str, Any]]) -> Dict[str, Any]:
         marcas = f.get("marcas") or []
         f_ing, f_sal, f_inst = f.get("fecha"), f.get("fecha_despacho"), f.get("fecha_instalacion")
         es_salida = est in _ESTADOS_SALIDA
+        # Cable UTP, gabinetes y contactos magnéticos: no se les exige serial, ID,
+        # técnico, oficina ni documento.
+        excepcion = es_producto_excepcion(desc)
 
-        if serial:
+        if excepcion:
+            pass
+        elif serial:
             por_serial[serial].append(f)
-        elif not any(x in _sin_tildes(desc) for x in _EXCEPCIONES_SERIAL):
+        else:
             agregar("E01", f, "SERIALES GSB", "La fila no tiene serial GSB y el producto no es una excepción.")
 
-        if id_eq:
+        if id_eq and not excepcion:
             por_id[id_eq].append(f)
 
         if "id_numerico" in marcas:
@@ -245,7 +260,7 @@ def detectar_errores(filas: List[Dict[str, Any]]) -> Dict[str, Any]:
                     if tipo_doc == "fecha" else
                     f"DOCUMENTO '{f.get('numero_orden')}' tiene forma de fecha, no de orden de compra o factura.")
 
-        if es_salida:
+        if es_salida and not excepcion:
             faltan = [n for n, v in (("OFICINA", f.get("oficina")), ("TECNICO", f.get("tecnico")),
                                      ("FECHA DE SALIDA", f_sal)) if not v]
             if faltan:
@@ -272,7 +287,7 @@ def detectar_errores(filas: List[Dict[str, Any]]) -> Dict[str, Any]:
         elif tipo_desc == "repetido":
             agregar("E09", f, "DESCRIPCIÓN", f"La descripción '{desc}' repite la referencia del producto.")
 
-        if not (f.get("numero_orden") or "").strip():
+        if not excepcion and not (f.get("numero_orden") or "").strip():
             agregar("E11", f, "DOCUMENTO", "La fila no tiene documento (orden de compra o factura).")
 
         if "sin_color" in marcas:

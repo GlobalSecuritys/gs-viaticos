@@ -323,9 +323,7 @@ export default function ModalSubirExcel({
                   <span className="mod-xls-kpi-val" style={{ color: '#2563eb' }}>
                     {Number(preview.resumen?.salidas || 0).toLocaleString('es-CO')}
                   </span>
-                  <span className="mod-xls-kpi-sub">
-                    {preview.resumen?.instaladas || 0} inst · {preview.resumen?.pendientes || 0} pend
-                  </span>
+                  <span className="mod-xls-kpi-sub">Salieron de bodega</span>
                 </div>
                 {preview.resumen?.prestamos > 0 && (
                   <div className="mod-xls-kpi">

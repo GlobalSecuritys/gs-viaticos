@@ -3,8 +3,8 @@ Informe único en PDF del dashboard de inventario (reemplaza los dos .xlsx).
 
 Contenido, en orden:
   1. Portada: planilla, fecha y hora (Bogotá), generado por, filtros.
-  2. Resumen: KPIs y definición de "Pendiente".
-  3. Gráficos estáticos: estado de las salidas, top 10 de stock, salidas por semana.
+  2. Resumen: KPIs (Total · En bodega · Salidas · Préstamos) y regla de salidas.
+  3. Gráficos estáticos: top 10 de stock, salidas por semana.
   4. Tablas: stock por producto · salidas por técnico · salidas por oficina ·
      préstamos · entradas por documento.
   5. Errores: resumen E01–E15 agrupado por gravedad.
@@ -57,7 +57,10 @@ from app.services.inventario_errores_planilla import errores_para_informe, norma
 NO_ESTA = "no está"
 LIMITE_DETALLE = 200       # errores con más filas se resumen
 FILAS_MUESTRA = 30         # filas que se muestran de un error resumido
-DEFINICION_PENDIENTE = "Pendiente = salida sin oficina ni fecha de instalación registradas."
+# Regla fija de Comware: toda fila verde / ESTADO "Salida - ..." salió de bodega, aunque le
+# falten datos o la oficina diga "DEVOLUCIÓN" (eso lo reportan E05 y E13). Nunca es bodega.
+REGLA_SALIDAS = ("Salidas: toda fila verde salió de bodega, aunque le falten técnico, oficina o fechas, "
+                 "o la oficina diga \"DEVOLUCIÓN\" (eso lo reportan E05 y E13). Nunca se cuenta como bodega.")
 
 _TINTA = colors.HexColor("#0f172a")
 _TINTA_2 = colors.HexColor("#475569")
@@ -350,18 +353,26 @@ def generar_informe_pdf(
     ult = k.get("ultima_actualizacion") or {}
     h.append(Paragraph("Resumen", _H1))
     kpis = [
-        ("Total de equipos", k.get("total_equipos")), ("En bodega", k.get("bodega")),
-        ("Pendientes por instalar", k.get("pendientes_instalar")), ("Instaladas", k.get("instaladas")),
-        ("Préstamos", k.get("prestamos")), ("Técnicos con pendientes", k.get("tecnicos_con_equipos")),
+        ("Total", k.get("total_equipos"), None), ("En bodega", k.get("bodega"), None),
+        ("Salidas", k.get("salidas_totales"), "Salieron de bodega"),
+        ("Préstamos", k.get("prestamos"), None),
     ]
     _k_lab = ParagraphStyle("klab", parent=_P, fontSize=7, leading=9, textColor=_TINTA_2)
     _k_val = ParagraphStyle("kval", parent=_P, fontName="Helvetica-Bold", fontSize=16, leading=20)
-    celdas = [[[Paragraph(n.upper(), _k_lab), Paragraph(_num(v), _k_val)] for n, v in kpis[i:i + 3]] for i in (0, 3)]
-    tk = Table(celdas, colWidths=[ancho_v / 3] * 3)
+    _k_det = ParagraphStyle("kdet", parent=_P, fontSize=7.5, leading=9.5, textColor=_TINTA_2)
+
+    def _celda(n: str, v: Any, det: Optional[str]) -> List[Any]:
+        c = [Paragraph(n.upper(), _k_lab), Paragraph(_num(v), _k_val)]
+        if det:
+            c.append(Paragraph(_esc(det), _k_det))
+        return c
+
+    celdas = [[_celda(*x) for x in kpis]]
+    tk = Table(celdas, colWidths=[ancho_v / 4] * 4)
     tk.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.5, _LINEA), ("INNERGRID", (0, 0), (-1, -1), 0.5, _LINEA),
                             ("TOPPADDING", (0, 0), (-1, -1), 7), ("BOTTOMPADDING", (0, 0), (-1, -1), 9),
                             ("LEFTPADDING", (0, 0), (-1, -1), 8), ("LINEABOVE", (0, 0), (-1, 0), 2, color)]))
-    h += [tk, Spacer(1, 6), Paragraph(DEFINICION_PENDIENTE, _P_NOTA),
+    h += [tk, Spacer(1, 6), Paragraph(REGLA_SALIDAS, _P_NOTA),
           Paragraph(f"Salidas sin fecha de salida: {_num((d.get('salidas_tiempo') or {}).get('salidas_sin_fecha'))} "
                     "(no entran en la serie semanal).", _P_NOTA),
           Paragraph(f"Última actualización de la planilla: {_esc(ult.get('fecha_bogota'))} · {_esc(ult.get('resumen'))}"
@@ -371,9 +382,6 @@ def generar_informe_pdf(
 
     # 3. Gráficos
     h.append(Paragraph("Gráficos", _H2))
-    h.append(_grafico_barras_h(["Instaladas", "Pendientes por instalar"],
-                               [int(k.get("instaladas") or 0), int(k.get("pendientes_instalar") or 0)],
-                               hex_pl, "Estado de las salidas", ancho_cm=14))
     stock = d.get("stock_por_producto") or []
     if stock:
         top = stock[:10]
@@ -387,23 +395,22 @@ def generar_informe_pdf(
 
     # 4. Tablas
     h += [PageBreak(), Paragraph("Stock por producto", _H2),
-          _tabla(["Producto", "En bodega", "Con serial GSB", "Sin serial GSB", "Pendientes", "Instaladas"],
+          _tabla(["Producto", "En bodega", "Con serial GSB", "Sin serial GSB", "Salidas"],
                  [(s["descripcion"], _num(s["cantidad"]), _num(s["con_serial"]), _num(s["sin_serial"]),
-                   _num(s["pendientes"]), _num(s["instaladas"])) for s in stock],
-                 [ancho_v * 0.45] + [ancho_v * 0.11] * 5, num_cols=(1, 2, 3, 4, 5), color=color)]
+                   _num(s["salidas"])) for s in stock],
+                 [ancho_v * 0.52] + [ancho_v * 0.12] * 4, num_cols=(1, 2, 3, 4), color=color)]
     h += [CondPageBreak(5 * cm), Paragraph("Salidas por técnico", _H2),
-          _tabla(["Técnico", "Pendientes", "Instaladas", "Total", "Pendiente más antiguo", "Días sin instalar"],
-                 [(t["tecnico"], _num(t["pendientes"]), _num(t["instaladas"]), _num(t["total"]),
-                   _fecha(t["fecha_mas_antigua"]), _num(t["dias_sin_instalar"]) if t["dias_sin_instalar"] is not None else NO_ESTA)
+          _tabla(["Técnico", "Salidas", "Última fecha de salida", "Oficinas de destino"],
+                 [(t["tecnico"], _num(t["total"]), _fecha(t["ultima_salida"]),
+                   ", ".join(t["oficinas"][:4]) + (f" +{len(t['oficinas']) - 4}" if len(t["oficinas"]) > 4 else "")
+                   if t["oficinas"] else NO_ESTA)
                   for t in d.get("salidas_por_tecnico") or []],
-                 [ancho_v * 0.32, ancho_v * 0.12, ancho_v * 0.12, ancho_v * 0.1, ancho_v * 0.18, ancho_v * 0.16],
-                 num_cols=(1, 2, 3, 5), color=color),
-          Paragraph("Días sin instalar: desde la fecha de salida del pendiente más antiguo hasta hoy.", _P_NOTA)]
+                 [ancho_v * 0.3, ancho_v * 0.1, ancho_v * 0.15, ancho_v * 0.45],
+                 num_cols=(1,), color=color)]
     h += [CondPageBreak(5 * cm), Paragraph("Salidas por oficina de destino", _H2),
-          _tabla(["Oficina (destino)", "Total", "Instaladas", "Pendientes"],
-                 [(o["oficina"], _num(o["total"]), _num(o["instaladas"]), _num(o["pendientes"]))
-                  for o in d.get("salidas_por_oficina") or []],
-                 [ancho_v * 0.55, ancho_v * 0.15, ancho_v * 0.15, ancho_v * 0.15], num_cols=(1, 2, 3), color=color),
+          _tabla(["Oficina (destino)", "Salidas"],
+                 [(o["oficina"], _num(o["total"])) for o in d.get("salidas_por_oficina") or []],
+                 [ancho_v * 0.8, ancho_v * 0.2], num_cols=(1,), color=color),
           Paragraph("Agrupadas por OFICINA de destino; solo se unifican tildes, espacios y guiones. Nombres distintos "
                     "de una misma oficina se reportan en E10.", _P_NOTA)]
     prest = (d.get("prestamos") or {}).get("items") or []

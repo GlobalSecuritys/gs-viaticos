@@ -407,7 +407,7 @@ def listar_planillas(
 
 @router.get("/planillas/{planilla_id}/resumen-comware")
 def resumen_comware(planilla_id: int, db: DB, current_user: LectorIN):
-    """Resumen de Comware (stock, salidas, instaladas, pendientes, alertas) calculado desde la BD."""
+    """Resumen de Comware (total, bodega, salidas, préstamos, alertas) calculado desde la BD."""
     if planilla_id != PLANILLA_COMWARE_ID:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

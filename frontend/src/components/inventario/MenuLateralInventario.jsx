@@ -9,7 +9,7 @@ import './MenuLateralInventario.css';
  * Proporciona acceso rápido a los 4 indicadores clave y a las 5 tarjetas de resumen:
  * 1. Cantidad total
  * 2. Salidas
- * 3. Equipos en técnicos (Préstamos a técnicos)
+ * 3. Salidas por técnico
  * 4. Préstamos (deshabilitado si no existe hoja)
  * 5. Compras recibidas
  */
@@ -28,7 +28,6 @@ export default function MenuLateralInventario({
 
   // Subvista activa dentro del drawer: null = vista principal de tarjetas
   const [seccionActiva, setSeccionActiva] = useState(null);
-  const [filtroSalidas, setFiltroSalidas] = useState('todas'); // 'todas' | 'instalado' | 'pendiente'
   const [busquedaDetalle, setBusquedaDetalle] = useState('');
 
   // ── Cargar datos del menú desde backend ──────────────────────────────────
@@ -91,9 +90,10 @@ export default function MenuLateralInventario({
   };
 
   const indicadores = datos?.indicadores || {
+    total_equipos: 0,
     unidades_bodega: 0,
     salidas_totales: 0,
-    pendientes_instalar: 0,
+    prestamos: 0,
     excel_actualizado: '--/--/---- --:--',
   };
 
@@ -109,9 +109,6 @@ export default function MenuLateralInventario({
 
   const salidasFiltradas = useMemo(() => {
     let items = tarjetas.salidas?.items || [];
-    if (filtroSalidas !== 'todas') {
-      items = items.filter((it) => it.estado === filtroSalidas);
-    }
     if (busquedaDetalle.trim()) {
       const q = busquedaDetalle.toLowerCase();
       items = items.filter(
@@ -123,7 +120,7 @@ export default function MenuLateralInventario({
       );
     }
     return items;
-  }, [tarjetas.salidas?.items, filtroSalidas, busquedaDetalle]);
+  }, [tarjetas.salidas?.items, busquedaDetalle]);
 
   const tecnicosFiltrados = useMemo(() => {
     const lista = tarjetas.equipos_tecnicos?.items || [];
@@ -210,7 +207,7 @@ export default function MenuLateralInventario({
             <h2 className="gsb-drawer-title">
               {seccionActiva === 'cantidad_total' && '📦 Cantidad Total'}
               {seccionActiva === 'salidas' && '📤 Salidas y Despachos'}
-              {seccionActiva === 'equipos_tecnicos' && '👷 Equipos en Técnicos'}
+              {seccionActiva === 'equipos_tecnicos' && '👷 Salidas por técnico'}
               {seccionActiva === 'prestamos' && '📋 Préstamos'}
               {seccionActiva === 'compras' && '🛒 Compras Recibidas'}
               {!seccionActiva && `Menú · ${planillaNombre}`}
@@ -274,44 +271,48 @@ export default function MenuLateralInventario({
               {/* ── A) 4 Indicadores Pequeños (Grilla 2x2) ── */}
               <section className="gsb-drawer-seccion-indicadores" aria-label="Indicadores rápidos">
                 <div className="gsb-drawer-indicadores-grid">
-                  {/* 1. Unidades en Bodega */}
+                  {/* Regla fija de Comware: solo Total · En bodega · Salidas · Préstamos.
+                      Toda fila verde salió de bodega; no hay subdivisión de salidas. */}
+                  <div className="gsb-indicador-card gsb-indicador-card--gris">
+                    <div className="gsb-indicador-icon-wrap">📦</div>
+                    <div className="gsb-indicador-text">
+                      <span className="gsb-indicador-label">Total</span>
+                      <strong className="gsb-indicador-val">
+                        {indicadores.total_equipos ??
+                          (indicadores.unidades_bodega || 0) +
+                            (indicadores.salidas_totales || 0) +
+                            (indicadores.prestamos || 0)}
+                      </strong>
+                    </div>
+                  </div>
+
                   <div className="gsb-indicador-card gsb-indicador-card--verde">
                     <div className="gsb-indicador-icon-wrap">🏢</div>
                     <div className="gsb-indicador-text">
-                      <span className="gsb-indicador-label">Unidades en bodega</span>
+                      <span className="gsb-indicador-label">En bodega</span>
                       <strong className="gsb-indicador-val">{indicadores.unidades_bodega}</strong>
                     </div>
                   </div>
 
-                  {/* 2. Salidas Totales */}
                   <div className="gsb-indicador-card gsb-indicador-card--azul">
                     <div className="gsb-indicador-icon-wrap">📤</div>
                     <div className="gsb-indicador-text">
-                      <span className="gsb-indicador-label">Salidas totales</span>
+                      <span className="gsb-indicador-label">Salidas</span>
                       <strong className="gsb-indicador-val">{indicadores.salidas_totales}</strong>
                     </div>
                   </div>
 
-                  {/* 3. Pendientes de Instalar */}
                   <div className="gsb-indicador-card gsb-indicador-card--ambar">
-                    <div className="gsb-indicador-icon-wrap">⏳</div>
+                    <div className="gsb-indicador-icon-wrap">📋</div>
                     <div className="gsb-indicador-text">
-                      <span className="gsb-indicador-label">Pendientes de instalar</span>
-                      <strong className="gsb-indicador-val">{indicadores.pendientes_instalar}</strong>
-                    </div>
-                  </div>
-
-                  {/* 4. Excel Actualizado */}
-                  <div className="gsb-indicador-card gsb-indicador-card--gris">
-                    <div className="gsb-indicador-icon-wrap">📅</div>
-                    <div className="gsb-indicador-text">
-                      <span className="gsb-indicador-label">Excel actualizado</span>
-                      <strong className="gsb-indicador-val gsb-indicador-val--sm">
-                        {indicadores.excel_actualizado}
-                      </strong>
+                      <span className="gsb-indicador-label">Préstamos</span>
+                      <strong className="gsb-indicador-val">{indicadores.prestamos ?? 0}</strong>
                     </div>
                   </div>
                 </div>
+                <p className="gsb-indicador-nota">
+                  📅 Actualizado: {indicadores.excel_actualizado}
+                </p>
               </section>
 
               {/* ── B) Tarjetas Grandes (Grilla 2 Columnas) ── */}
@@ -347,7 +348,6 @@ export default function MenuLateralInventario({
                     className="gsb-card-modulo gsb-card-modulo--salidas"
                     onClick={() => {
                       setSeccionActiva('salidas');
-                      setFiltroSalidas('todas');
                       setBusquedaDetalle('');
                     }}
                   >
@@ -361,12 +361,12 @@ export default function MenuLateralInventario({
                         {tarjetas.salidas?.numero || `${indicadores.salidas_totales ?? 0} despachos`}
                       </div>
                       <div className="gsb-card-sub">
-                        {tarjetas.salidas?.subtitulo || `${indicadores.pendientes_instalar ?? 0} pendientes de instalación`}
+                        {tarjetas.salidas?.subtitulo || 'Salieron de bodega'}
                       </div>
                     </div>
                   </button>
 
-                  {/* Tarjeta 3: Equipos en Técnicos */}
+                  {/* Tarjeta 3: Salidas por técnico */}
                   <button
                     type="button"
                     className="gsb-card-modulo gsb-card-modulo--tecnicos"
@@ -380,12 +380,12 @@ export default function MenuLateralInventario({
                       <span className="gsb-card-flecha">→</span>
                     </div>
                     <div className="gsb-card-modulo-body">
-                      <h3 className="gsb-card-title">Equipos en técnicos</h3>
+                      <h3 className="gsb-card-title">Salidas por técnico</h3>
                       <div className="gsb-card-num">
-                        {tarjetas.equipos_tecnicos?.numero || '0 técnicos activos'}
+                        {tarjetas.equipos_tecnicos?.numero || '0 técnicos'}
                       </div>
                       <div className="gsb-card-sub">
-                        {tarjetas.equipos_tecnicos?.subtitulo || '0 unidades en manos de técnicos'}
+                        {tarjetas.equipos_tecnicos?.subtitulo || '0 salidas'}
                       </div>
                     </div>
                   </button>
@@ -516,30 +516,6 @@ export default function MenuLateralInventario({
               {/* ── Subvista 2: Salidas ── */}
               {seccionActiva === 'salidas' && (
                 <div className="gsb-detalle-box">
-                  <div className="gsb-filtro-chips-row">
-                    <button
-                      type="button"
-                      className={`gsb-chip-btn ${filtroSalidas === 'todas' ? 'gsb-chip-btn--activo' : ''}`}
-                      onClick={() => setFiltroSalidas('todas')}
-                    >
-                      Todas ({tarjetas.salidas?.resumen_estados?.total ?? 0})
-                    </button>
-                    <button
-                      type="button"
-                      className={`gsb-chip-btn ${filtroSalidas === 'instalado' ? 'gsb-chip-btn--activo' : ''}`}
-                      onClick={() => setFiltroSalidas('instalado')}
-                    >
-                      Instaladas ({tarjetas.salidas?.resumen_estados?.instaladas ?? 0})
-                    </button>
-                    <button
-                      type="button"
-                      className={`gsb-chip-btn ${filtroSalidas === 'pendiente' ? 'gsb-chip-btn--activo' : ''}`}
-                      onClick={() => setFiltroSalidas('pendiente')}
-                    >
-                      Pendientes ({tarjetas.salidas?.resumen_estados?.pendientes ?? 0})
-                    </button>
-                  </div>
-
                   <div className="gsb-detalle-toolbar">
                     <input
                       type="text"
@@ -562,33 +538,25 @@ export default function MenuLateralInventario({
                     <table className="gsb-detalle-tabla">
                       <thead>
                         <tr>
-                          <th>Estado</th>
                           <th>Descripción</th>
                           <th>Serial</th>
                           <th>Técnico</th>
-                          <th>Oficina Destino</th>
-                          <th>Fecha Despacho</th>
+                          <th>Oficina</th>
+                          <th>Fecha de salida</th>
+                          <th>Oficina instalada</th>
+                          <th>Fecha de instalación</th>
                         </tr>
                       </thead>
                       <tbody>
                         {salidasFiltradas.map((s) => (
                           <tr key={s.id}>
-                            <td>
-                              {s.estado === 'instalado' ? (
-                                <span className="gsb-badge-estado gsb-badge-estado--verde">
-                                  ✓ Instalado
-                                </span>
-                              ) : (
-                                <span className="gsb-badge-estado gsb-badge-estado--ambar">
-                                  ⏳ Pendiente
-                                </span>
-                              )}
-                            </td>
                             <td className="td-nombre">{s.descripcion}</td>
                             <td>{s.serial || <span className="td-muted">—</span>}</td>
                             <td>{s.tecnico || <span className="td-muted">—</span>}</td>
                             <td>{s.oficina || <span className="td-muted">—</span>}</td>
                             <td className="td-fecha">{s.fecha_despacho || '—'}</td>
+                            <td>{s.oficina_instalada || <span className="td-muted">—</span>}</td>
+                            <td className="td-fecha">{s.fecha_instalacion || '—'}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -609,7 +577,7 @@ export default function MenuLateralInventario({
                       onChange={(e) => setBusquedaDetalle(e.target.value)}
                     />
                     <span className="gsb-detalle-conteo">
-                      {tecnicosFiltrados.length} técnicos activos
+                      {tecnicosFiltrados.length} técnicos
                     </span>
                   </div>
 

@@ -766,3 +766,9 @@
   }
 }
 
+
+.gsb-indicador-nota {
+  margin: 8px 2px 0;
+  font-size: 0.75rem;
+  color: #64748b;
+}

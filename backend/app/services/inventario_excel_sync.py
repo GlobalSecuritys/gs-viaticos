@@ -336,7 +336,8 @@ COLUMNAS_FORMATO_PRINCIPAL = [
     "ESTADO", "COLOR ORIGINAL",
 ]
 _ESTADO_TEXTO = {
-    "stock": "Bodega", "pendiente": "Salida - pendiente", "instalado": "Salida - instalada", "prestamo": "Préstamo",
+    # Regla fija: toda salida es "Salida" (salió de bodega), sin subdivisión.
+    "stock": "Bodega", "pendiente": "Salida", "instalado": "Salida", "prestamo": "Préstamo",
 }
 _COLS_TEXTO = (3, 4, 7, 8)  # DOCUMENTO, CODIGO DE BARRAS, ID. EQUIPO, SERIALES GSB
 
@@ -391,6 +392,27 @@ def _crear_workbook_formato_principal(registros: List[Any]) -> openpyxl.Workbook
     tabla.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=False)
     ws.add_table(tabla)
     ws.freeze_panes = "A2"
+
+    # Hoja LEEME (la carga solo lee la hoja INVENTARIO)
+    leeme = wb.create_sheet("LEEME", 0)
+    textos = [
+        "Inventario RTC – Comware · generado desde la base de datos",
+        "",
+        "REGLA FIJA DE SALIDAS: toda fila verde (ESTADO \"Salida\") SALIÓ DE BODEGA, aunque le falten "
+        "técnico, oficina o fecha de salida, o la oficina diga \"DEVOLUCIÓN\". Nunca se cuenta como "
+        "bodega (los datos faltantes los reporta E05 y la devolución E13).",
+        "OFICINA INSTALADA y FECHA DE INSTALACION son columnas informativas, tal como vienen.",
+        "ESTADO permitido: Bodega · Salida · Préstamo.",
+        "FILA EXCEL ORIGINAL: fila del Excel original, usada por el informe de errores para ubicar cada equipo.",
+        "DOCUMENTO, CODIGO DE BARRAS, ID. EQUIPO y SERIALES GSB van como texto.",
+        "Todo equipo lleva serial GSB, salvo cable UTP, gabinetes y contactos magnéticos. "
+        "Los huecos del consecutivo GSB son normales.",
+    ]
+    for i, t in enumerate(textos, start=1):
+        c = leeme.cell(i, 1, t)
+        c.font = Font(name="Arial", size=11, bold=(i == 1 or t.startswith("REGLA")))
+    leeme.column_dimensions["A"].width = 140
+    wb.active = 1
     return wb
 
 

@@ -331,26 +331,28 @@ def _bloque_filtros(db: Session) -> Dict[str, List[str]]:
     return {"productos": list(r[0] or []), "tecnicos": list(r[1] or []), "oficinas": list(r[2] or [])}
 
 
+# Toda salida (verde) cuenta igual: salió de bodega. Los dos valores internos de
+# estado de salida no se distinguen en ninguna vista.
+_ES_SALIDA = "est IN ('pendiente', 'instalado')"
+
+
 def _bloque_kpis(db: Session) -> Dict[str, int]:
     r = _q(
         db,
         "SELECT "
         "COALESCE(SUM(qty) FILTER (WHERE est = 'stock'), 0), "
-        "COALESCE(SUM(qty) FILTER (WHERE est = 'pendiente'), 0), "
-        "COALESCE(SUM(qty) FILTER (WHERE est = 'instalado'), 0), "
-        "COALESCE(SUM(qty) FILTER (WHERE est = 'prestamo'), 0), "
-        "COUNT(DISTINCT COALESCE(tec, 'SIN TÉCNICO ASIGNADO')) FILTER (WHERE est = 'pendiente') "
+        f"COALESCE(SUM(qty) FILTER (WHERE {_ES_SALIDA}), 0), "
+        "COALESCE(SUM(qty) FILTER (WHERE est = 'prestamo'), 0) "
         "FROM dash",
     )[0]
-    bodega, pend, inst, prest, n_tec = (int(v or 0) for v in r)
+    bodega, salidas, prest = (int(v or 0) for v in r)
+    # REGLA FIJA DE COMWARE: toda fila verde (ESTADO "Salida - ...") salió de bodega.
+    # Solo existen cuatro cifras: Total · En bodega · Salidas · Préstamos.
     return {
-        "total_equipos": bodega + pend + inst + prest,
+        "total_equipos": bodega + salidas + prest,
         "bodega": bodega,
-        "salidas_totales": pend + inst,
-        "pendientes_instalar": pend,
-        "instaladas": inst,
+        "salidas_totales": salidas,
         "prestamos": prest,
-        "tecnicos_con_equipos": n_tec,
     }
 
 
@@ -361,60 +363,57 @@ def _bloque_stock(db: Session) -> List[Dict[str, Any]]:
         "COALESCE(SUM(qty) FILTER (WHERE est = 'stock'), 0), "
         "COALESCE(SUM(qty) FILTER (WHERE est = 'stock' AND serial IS NOT NULL), 0), "
         "COALESCE(SUM(qty) FILTER (WHERE est = 'stock' AND serial IS NULL), 0), "
-        "COALESCE(SUM(qty) FILTER (WHERE est = 'pendiente'), 0), "
-        "COALESCE(SUM(qty) FILTER (WHERE est = 'instalado'), 0) "
+        f"COALESCE(SUM(qty) FILTER (WHERE {_ES_SALIDA}), 0) "
         "FROM dash GROUP BY 1 HAVING COALESCE(SUM(qty) FILTER (WHERE est = 'stock'), 0) > 0 "
         "ORDER BY 2 DESC, 1",
     )
     return [
         {"descripcion": d, "cantidad": int(c), "con_serial": int(cs), "sin_serial": int(ss),
-         "pendientes": int(p), "instaladas": int(i)}
-        for d, c, cs, ss, p, i in rows
+         "salidas": int(sal)}
+        for d, c, cs, ss, sal in rows
     ]
 
 
 def _bloque_salidas_tiempo(db: Session) -> Dict[str, Any]:
     rows = _q(
         db,
-        "WITH s AS (SELECT * FROM dash WHERE est IN ('pendiente', 'instalado')) "
-        "SELECT g, k, COALESCE(SUM(qty), 0), "
-        "COALESCE(SUM(qty) FILTER (WHERE est = 'instalado'), 0), "
-        "COALESCE(SUM(qty) FILTER (WHERE est = 'pendiente'), 0) FROM ("
-        "  SELECT 'm' g, to_char(f_desp, 'YYYY-MM') k, est, qty FROM s WHERE f_desp IS NOT NULL "
-        "  UNION ALL SELECT 'w', to_char(f_desp, 'IYYY-\"W\"IW'), est, qty FROM s WHERE f_desp IS NOT NULL "
-        "  UNION ALL SELECT 'x', NULL, est, qty FROM s WHERE f_desp IS NULL"
+        f"WITH s AS (SELECT * FROM dash WHERE {_ES_SALIDA}) "
+        "SELECT g, k, COALESCE(SUM(qty), 0) FROM ("
+        "  SELECT 'm' g, to_char(f_desp, 'YYYY-MM') k, qty FROM s WHERE f_desp IS NOT NULL "
+        "  UNION ALL SELECT 'w', to_char(f_desp, 'IYYY-\"W\"IW'), qty FROM s WHERE f_desp IS NOT NULL "
+        "  UNION ALL SELECT 'x', NULL, qty FROM s WHERE f_desp IS NULL"
         ") t GROUP BY g, k ORDER BY g, k",
     )
     por_mes: List[Dict[str, Any]] = []
     por_semana: List[Dict[str, Any]] = []
     sin_fecha = 0
-    for g, k, sal, inst, pend in rows:
+    for g, k, sal in rows:
         if g == "x":
             sin_fecha = int(sal or 0)
         elif g == "m":
             y, m = int(k[:4]), int(k[5:7])
             por_mes.append({"periodo": k, "etiqueta": f"{_MESES_ES[m]} {y}",
-                            "salidas": int(sal), "instaladas": int(inst), "pendientes": int(pend)})
+                            "salidas": int(sal)})
         else:
             por_semana.append({"periodo": k, "etiqueta": k.replace("-W", " · Sem "),
-                               "salidas": int(sal), "instaladas": int(inst), "pendientes": int(pend)})
+                               "salidas": int(sal)})
     # Los registros sin fecha de salida no entran en las series: se informan aparte
     return {"por_mes": por_mes, "por_semana": por_semana, "salidas_sin_fecha": sin_fecha}
 
 
 def _bloque_tecnicos(db: Session) -> List[Dict[str, Any]]:
+    """Salidas por técnico: todas las salidas (verdes) cuentan igual."""
     rows = _q(
         db,
         f"""
         WITH p AS (
             SELECT *, COALESCE(tec, 'SIN TÉCNICO ASIGNADO') tk,
                    row_number() OVER (PARTITION BY COALESCE(tec, 'SIN TÉCNICO ASIGNADO') ORDER BY ord) rn
-            FROM dash WHERE est = 'pendiente'
+            FROM dash WHERE {_ES_SALIDA}
         )
         SELECT tk, SUM(qty),
                COALESCE(array_agg(DISTINCT ofic) FILTER (WHERE ofic IS NOT NULL), '{{}}'),
-               MIN(f_desp),
-               COALESCE(SUM(qty) FILTER (WHERE f_desp IS NULL), 0),
+               MAX(f_desp),
                COALESCE(json_agg(json_build_object(
                    'registro_id', registro_id, 'descripcion', COALESCE(desc_u, '{_SIN_DESC}'),
                    'serial', serial, 'oficina', ofic, 'fecha_despacho', f_desp
@@ -422,22 +421,17 @@ def _bloque_tecnicos(db: Session) -> List[Dict[str, Any]]:
         FROM p GROUP BY tk
         """,
     )
-    hoy = date.today()
-    lista = []
-    for tk, uds, oficinas, f_ant, sin_fecha, equipos in rows:
-        dias = (hoy - f_ant).days if f_ant else 0
-        lista.append({
+    lista = [
+        {
             "tecnico": tk,
-            "unidades_pendientes": int(uds or 0),
+            "salidas": int(uds or 0),
             "oficinas": sorted(oficinas or []),
-            "fecha_mas_antigua": f_ant.isoformat() if f_ant else None,
-            "dias_sin_instalar": dias,
-            # Solo se marca retraso con fecha real; los sin fecha se cuentan aparte
-            "alerta_retraso": bool(f_ant and dias > 15),
-            "unidades_sin_fecha": int(sin_fecha or 0),
+            "ultima_salida": f_ult.isoformat() if f_ult else None,
             "equipos": equipos if isinstance(equipos, list) else json.loads(equipos or "[]"),
-        })
-    lista.sort(key=lambda x: (-x["unidades_pendientes"], -x["dias_sin_instalar"]))
+        }
+        for tk, uds, oficinas, f_ult, equipos in rows
+    ]
+    lista.sort(key=lambda x: (-x["salidas"], x["tecnico"]))
     return lista
 
 
@@ -454,16 +448,13 @@ def _bloque_oficinas(db: Session, limite: Optional[int] = 10) -> List[Dict[str, 
         db,
         f"SELECT COALESCE({_clave_oficina('ofic')}, '') k, "
         "COALESCE(mode() WITHIN GROUP (ORDER BY ofic), 'SIN OFICINA REGISTRADA'), SUM(qty), "
-        "COALESCE(SUM(qty) FILTER (WHERE est = 'instalado'), 0), "
-        "COALESCE(SUM(qty) FILTER (WHERE est = 'pendiente'), 0), "
         "COALESCE(array_agg(DISTINCT ofic) FILTER (WHERE ofic IS NOT NULL), '{}') "
-        "FROM dash WHERE est IN ('pendiente', 'instalado') GROUP BY 1 ORDER BY 3 DESC, 2"
+        f"FROM dash WHERE {_ES_SALIDA} GROUP BY 1 ORDER BY 3 DESC, 2"
         + (f" LIMIT {int(limite)}" if limite else ""),
     )
     return [
-        {"oficina": nombre, "total": int(t), "instaladas": int(i), "pendientes": int(p),
-         "escrituras": sorted(esc or [])}
-        for _k, nombre, t, i, p, esc in rows
+        {"oficina": nombre, "total": int(t), "escrituras": sorted(esc or [])}
+        for _k, nombre, t, esc in rows
     ]
 
 
@@ -488,24 +479,17 @@ def _bloque_entradas(db: Session, limite: Optional[int] = 30) -> List[Dict[str, 
 
 
 def _bloque_salidas_por_tecnico(db: Session) -> List[Dict[str, Any]]:
-    """Para el informe: por técnico, unidades pendientes e instaladas y días del pendiente más antiguo."""
+    """Para el informe: total de salidas por técnico y oficinas de destino."""
     rows = _q(
         db,
-        "SELECT COALESCE(tec, 'SIN TÉCNICO ASIGNADO') tk, "
-        "COALESCE(SUM(qty) FILTER (WHERE est = 'pendiente'), 0), "
-        "COALESCE(SUM(qty) FILTER (WHERE est = 'instalado'), 0), "
-        "MIN(f_desp) FILTER (WHERE est = 'pendiente'), "
-        "COALESCE(SUM(qty) FILTER (WHERE est = 'pendiente' AND f_desp IS NULL), 0), "
+        "SELECT COALESCE(tec, 'SIN TÉCNICO ASIGNADO') tk, SUM(qty), MAX(f_desp), "
         "COALESCE(array_agg(DISTINCT ofic) FILTER (WHERE ofic IS NOT NULL), '{}') "
-        "FROM dash WHERE est IN ('pendiente', 'instalado') GROUP BY 1 ORDER BY 2 DESC, 3 DESC, 1",
+        f"FROM dash WHERE {_ES_SALIDA} GROUP BY 1 ORDER BY 2 DESC, 1",
     )
-    hoy = date.today()
     return [
-        {"tecnico": tk, "pendientes": int(p), "instaladas": int(i), "total": int(p) + int(i),
-         "fecha_mas_antigua": f.isoformat() if f else None,
-         "dias_sin_instalar": (hoy - f).days if f else None,
-         "pendientes_sin_fecha": int(sf), "oficinas": sorted(of or [])}
-        for tk, p, i, f, sf, of in rows
+        {"tecnico": tk, "total": int(t), "ultima_salida": f.isoformat() if f else None,
+         "oficinas": sorted(of or [])}
+        for tk, t, f, of in rows
     ]
 
 
@@ -549,10 +533,10 @@ def _bloque_alertas(db: Session, meta: Dict[str, Any]) -> Dict[str, Any]:
           AND est <> 'prestamo' AND serial IS NULL AND NOT ({excep})
         UNION ALL
         SELECT 'salidas_sin_despacho', ord, serial, 1, '{{}}', {desc}, registro_id, fila_excel, hoja, tec
-        FROM dash WHERE est IN ('pendiente', 'instalado') AND ofic IS NULL AND tec IS NULL AND f_desp IS NULL
+        FROM dash WHERE {_ES_SALIDA} AND ofic IS NULL AND tec IS NULL AND f_desp IS NULL AND NOT ({excep})
         UNION ALL
         SELECT 'salidas_sin_fecha', ord, serial, 1, '{{}}', {desc}, registro_id, fila_excel, hoja, tec
-        FROM dash WHERE est IN ('pendiente', 'instalado') AND f_desp IS NULL
+        FROM dash WHERE {_ES_SALIDA} AND f_desp IS NULL
     ), num AS (
         SELECT *, COUNT(*) OVER (PARTITION BY tipo) total_tipo,
                row_number() OVER (PARTITION BY tipo ORDER BY COALESCE(serial, ''), ord) rn
@@ -754,19 +738,7 @@ def obtener_dashboard_planilla(
     finally:
         db.rollback()  # descarta las tablas temporales
 
-    if kpis is None:
-        errores.setdefault("estado", MENSAJE_BLOQUE_FALLIDO)
-        kpis_out: Dict[str, Any] = {"ultima_actualizacion": ultima_act}
-        estado_salidas: List[Dict[str, Any]] = []
-    else:
-        sal = kpis["salidas_totales"]
-        pct_inst = round((kpis["instaladas"] / sal) * 100, 1) if sal > 0 else 0.0
-        pct_pend = round((kpis["pendientes_instalar"] / sal) * 100, 1) if sal > 0 else 0.0
-        kpis_out = {**kpis, "ultima_actualizacion": ultima_act}
-        estado_salidas = [
-            {"estado": "instalado", "label": "Instaladas", "cantidad": kpis["instaladas"], "porcentaje": pct_inst},
-            {"estado": "pendiente", "label": "Pendientes", "cantidad": kpis["pendientes_instalar"], "porcentaje": pct_pend},
-        ]
+    kpis_out: Dict[str, Any] = {**(kpis or {}), "ultima_actualizacion": ultima_act}
 
     resultado = {
         "planilla": info,
@@ -781,7 +753,6 @@ def obtener_dashboard_planilla(
         "kpis": kpis_out,
         "stock_por_producto": stock,
         "salidas_tiempo": tiempo,
-        "estado_salidas": estado_salidas,
         "equipos_tecnicos": tecnicos_l,
         "salidas_por_oficina": oficinas_l,
         "entradas_por_orden": entradas,

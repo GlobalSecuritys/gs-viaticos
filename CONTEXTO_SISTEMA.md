@@ -225,6 +225,20 @@ Control de acceso declarado en el docstring (`inventario.py:1-10`): captura/cons
 | `GET /inventario/items/{item_id}/kardex` | `580` | Lista historial de movimientos. |
 | `GET /inventario/reportes/global` | `600` | `LectorIN` (reporte consolidado). |
 
+#### 4.8.1 RTC – Comware (planilla 2): reglas del inventario
+
+- **Fuente:** Comware se lee siempre de la BD (`inventario_registros`), nunca de archivos del disco. El Excel se carga con [⬆ Subir Excel] o con `backend/scripts/cargar_excel_planilla.py`, que reemplazan el inventario completo.
+- **Formato del Excel:** el principal es la hoja `INVENTARIO` (tabla "Inventario") con las columnas ESTADO y FILA EXCEL ORIGINAL. El alternativo es la hoja `BASE DE DATOS PARA INVENTARIO F`, con el estado por color. La configuración vive en `inventario_planillas.config_excel`.
+- **REGLA FIJA, salidas:** toda fila verde (ESTADO "Salida") **salió de bodega**. Cuenta como salida aunque le falten técnico, oficina o fecha de salida, y aunque la oficina diga "DEVOLUCIÓN". Nunca se cuenta como bodega.
+  - Los datos faltantes los reporta el error E05 y la devolución el E13.
+  - No hay subdivisión de las salidas. Dashboard, Menú, planilla, filtros, tarjetas y PDF muestran solo cuatro cifras: **Total · En bodega · Salidas · Préstamos**. Filtros rápidos: Todos / Bodega / Salidas / Préstamos. No hay días ni alertas por tiempo desde la salida.
+  - OFICINA INSTALADA y FECHA DE INSTALACION son solo columnas de la tabla, tal como vienen en el Excel.
+  - El Excel que exporta la app escribe ESTADO = Bodega · Salida · Préstamo. La carga acepta además los textos "Salida - …" del Excel original.
+- **Serial GSB:** todo equipo lleva serial GSB, salvo cable UTP, gabinetes y contactos magnéticos. Los huecos del consecutivo son normales.
+- **Productos de excepción** (cable UTP, carreta de cable, gabinetes, contactos magnéticos): no llevan referencia, serial, ID, técnico, oficina ni documento. Salir de bodega sin esos datos **no es error**: no entran en E01, E02, E03, E05 ni E11, ni en la alerta de salidas sin despacho.
+- **Errores E01–E15:** solo describen qué error hay, cuántos y en qué filas; no proponen correcciones. Si un valor no está, se muestra "no está".
+- **Horas:** la BD guarda las horas en UTC y se muestran en hora de Bogotá.
+
 ### 4.9 Talento Humano (`AD`) — `/talento-humano` (`talento_humano.py`)
 
 | Endpoint | Línea | Protección / notas |

@@ -1140,12 +1140,8 @@ export default function Inventario() {
                             : estTipo === 'salida'
                             ? 'Salida'
                             : 'Bodega';
-                        const estTitle =
-                          estRaw === 'instalado'
-                            ? 'Salida instalada'
-                            : estRaw === 'pendiente'
-                            ? 'Salida pendiente de instalación'
-                            : estLabel;
+                        // Regla fija de Comware: toda salida es solo "Salida" (salió de bodega)
+                        const estTitle = estLabel;
 
                         return (
                           <tr key={fila._id || idx} className="sgc-inv-tr">

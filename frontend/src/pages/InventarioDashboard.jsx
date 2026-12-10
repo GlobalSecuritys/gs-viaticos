@@ -4,12 +4,8 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
-  Cell,
-  Legend,
   Line,
   LineChart,
-  Pie,
-  PieChart,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -344,37 +340,31 @@ export default function InventarioDashboard() {
           {/* ═══ 1. KPIs ═══ */}
           {errBloque.kpis && <FalloSeccion mensaje={`Indicadores principales: ${errBloque.kpis}`} />}
           <section className="idb-kpis-grid" aria-label="Indicadores principales">
+            {/* REGLA FIJA DE COMWARE: toda fila verde (ESTADO "Salida - ...") salió de bodega,
+                aunque le falten datos. Solo cuatro cifras: Total · En bodega · Salidas · Préstamos. */}
+            <div className="idb-kpi-card">
+              <span className="idb-kpi-label">Total</span>
+              <strong className="idb-kpi-value">{fmtNum(datos.kpis.total_equipos)}</strong>
+              <span className="idb-kpi-hint">Equipos en la planilla</span>
+            </div>
+
             <div className="idb-kpi-card idb-kpi-card--accent">
               <span className="idb-kpi-label">En bodega</span>
               <strong className="idb-kpi-value">{fmtNum(datos.kpis.bodega)}</strong>
-              <span className="idb-kpi-hint">Total equipos: {fmtNum(datos.kpis.total_equipos)}</span>
-            </div>
-
-            <div className="idb-kpi-card">
-              <span className="idb-kpi-label">Salidas totales</span>
-              <strong className="idb-kpi-value">{fmtNum(datos.kpis.salidas_totales)}</strong>
-              <span className="idb-kpi-hint">{fmtNum(datos.kpis.instaladas)} instaladas</span>
+              <span className="idb-kpi-hint">Disponibles en bodega</span>
             </div>
 
             <div className="idb-kpi-card idb-kpi-card--amber">
-              <span className="idb-kpi-label">Pendientes por instalar</span>
-              <strong className="idb-kpi-value">{fmtNum(datos.kpis.pendientes_instalar)}</strong>
-              <span className="idb-kpi-hint">En poder de técnicos</span>
+              <span className="idb-kpi-label">Salidas</span>
+              <strong className="idb-kpi-value">{fmtNum(datos.kpis.salidas_totales)}</strong>
+              <span className="idb-kpi-hint">Salieron de bodega</span>
             </div>
 
-            <div className="idb-kpi-card">
-              <span className="idb-kpi-label">Técnicos con equipos</span>
-              <strong className="idb-kpi-value">{fmtNum(datos.kpis.tecnicos_con_equipos)}</strong>
-              <span className="idb-kpi-hint">Con pendientes activos</span>
+            <div className="idb-kpi-card idb-kpi-card--lila">
+              <span className="idb-kpi-label">Préstamos</span>
+              <strong className="idb-kpi-value">{fmtNum(datos.kpis.prestamos)}</strong>
+              <span className="idb-kpi-hint">Unidades prestadas aparte</span>
             </div>
-
-            {datos.prestamos?.mostrar && (
-              <div className="idb-kpi-card idb-kpi-card--lila">
-                <span className="idb-kpi-label">Préstamos</span>
-                <strong className="idb-kpi-value">{fmtNum(datos.kpis.prestamos)}</strong>
-                <span className="idb-kpi-hint">Unidades prestadas aparte</span>
-              </div>
-            )}
 
             <div className="idb-kpi-card idb-kpi-card--wide">
               <span className="idb-kpi-label">Última actualización</span>
@@ -390,7 +380,7 @@ export default function InventarioDashboard() {
             </div>
           </section>
 
-          {/* ═══ GRÁFICOS: 2. Stock por producto + 4. Estado salidas ═══ */}
+          {/* ═══ GRÁFICOS: 2. Stock por producto ═══ */}
           <div className="idb-grid-2col">
             {/* 2. Stock por producto */}
             <section className="idb-card idb-card--span2">
@@ -454,8 +444,8 @@ export default function InventarioDashboard() {
             </section>
           </div>
 
-          {/* ═══ 3. Salidas en el tiempo + 4. Estado salidas ═══ */}
-          <div className="idb-grid-asymmetric">
+          {/* ═══ 3. Salidas en el tiempo ═══ */}
+          <div className="idb-grid-1col">
             <section className="idb-card">
               <div className="idb-card-head">
                 <div>
@@ -497,29 +487,15 @@ export default function InventarioDashboard() {
                       <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                       <XAxis dataKey="etiqueta" tick={{ fontSize: 11.5 }} />
                       <YAxis tick={{ fontSize: 12 }} />
-                      <Tooltip formatter={(val) => fmtNum(val)} />
-                      <Legend />
+                      <Tooltip formatter={(val) => [fmtNum(val), 'Salidas']} />
                       <Line
                         type="monotone"
                         dataKey="salidas"
-                        name="Total salidas"
+                        name="Salidas"
                         stroke={colorPlanilla}
-                        strokeWidth={2.5}
-                        dot={{ r: 3.5 }}
-                      />
-                      <Line
-                        type="monotone"
-                        dataKey="instaladas"
-                        name="Instaladas"
-                        stroke="#16a34a"
                         strokeWidth={2}
-                      />
-                      <Line
-                        type="monotone"
-                        dataKey="pendientes"
-                        name="Pendientes"
-                        stroke="#d97706"
-                        strokeWidth={2}
+                        dot={{ r: 4 }}
+                        activeDot={{ r: 6 }}
                       />
                     </LineChart>
                   </ResponsiveContainer>
@@ -527,63 +503,16 @@ export default function InventarioDashboard() {
               )}
             </section>
 
-            {/* 4. Estado de las salidas */}
-            <section className="idb-card">
-              <div className="idb-card-head">
-                <div>
-                  <h2>Estado de las salidas</h2>
-                  <p>Instaladas vs pendientes por instalar</p>
-                </div>
-              </div>
-
-              {errBloque.estado || errBloque.kpis ? (
-                <FalloSeccion mensaje={errBloque.estado || errBloque.kpis} />
-              ) : (datos.kpis.salidas_totales || 0) === 0 ? (
-                <div className="idb-empty">No hay salidas para calcular distribución.</div>
-              ) : (
-                <>
-                  <div className="idb-chart-wrap" style={{ height: 230 }}>
-                    <ResponsiveContainer width="100%" height="100%">
-                      <PieChart>
-                        <Pie
-                          data={datos.estado_salidas}
-                          dataKey="cantidad"
-                          nameKey="label"
-                          innerRadius={52}
-                          outerRadius={84}
-                          paddingAngle={3}
-                        >
-                          <Cell fill="#16a34a" />
-                          <Cell fill="#f59e0b" />
-                        </Pie>
-                        <Tooltip formatter={(val) => fmtNum(val)} />
-                        <Legend />
-                      </PieChart>
-                    </ResponsiveContainer>
-                  </div>
-                  <div className="idb-estado-resumen">
-                    {datos.estado_salidas.map((e) => (
-                      <div key={e.estado} className="idb-estado-pill">
-                        <span>{e.label}</span>
-                        <strong>
-                          {fmtNum(e.cantidad)} ({e.porcentaje}%)
-                        </strong>
-                      </div>
-                    ))}
-                  </div>
-                </>
-              )}
-            </section>
           </div>
 
-          {/* ═══ 5. Equipos en técnicos + 6. Salidas por oficina/sede ═══ */}
+          {/* ═══ 5. Salidas por técnico + 6. Salidas por oficina/sede ═══ */}
           <div className="idb-grid-2col">
-            {/* 5. Equipos en técnicos */}
+            {/* 5. Salidas por técnico: todas las salidas cuentan igual */}
             <section className="idb-card">
               <div className="idb-card-head">
                 <div>
-                  <h2>Equipos en técnicos</h2>
-                  <p>Pendientes por instalar · Se resalta &gt; 15 días sin instalar</p>
+                  <h2>Salidas por técnico</h2>
+                  <p>Equipos que salieron de bodega, por técnico · clic para ver el detalle</p>
                 </div>
                 <span className="idb-count-pill">
                   {fmtNum(datos.equipos_tecnicos?.length)} técnicos
@@ -593,15 +522,15 @@ export default function InventarioDashboard() {
               {errBloque.tecnicos ? (
                 <FalloSeccion mensaje={errBloque.tecnicos} />
               ) : (datos.equipos_tecnicos || []).length === 0 ? (
-                <div className="idb-empty">No hay técnicos con equipos pendientes.</div>
+                <div className="idb-empty">No hay salidas para los filtros actuales.</div>
               ) : (
                 <div className="idb-table-scroll">
                   <table className="idb-table">
                     <thead>
                       <tr>
                         <th>Técnico</th>
-                        <th>Pend.</th>
-                        <th>Antigüedad</th>
+                        <th>Salidas</th>
+                        <th>Última salida</th>
                         <th>Oficinas</th>
                       </tr>
                     </thead>
@@ -611,7 +540,7 @@ export default function InventarioDashboard() {
                         return (
                           <React.Fragment key={tec.tecnico}>
                             <tr
-                              className={`idb-tr-clickable ${tec.alerta_retraso ? 'idb-tr-retraso' : ''}`}
+                              className="idb-tr-clickable"
                               onClick={() =>
                                 setTecnicoExpandido(abierto ? null : tec.tecnico)
                               }
@@ -621,20 +550,11 @@ export default function InventarioDashboard() {
                               </td>
                               <td>
                                 <span className="idb-badge-qty">
-                                  {fmtNum(tec.unidades_pendientes)}
+                                  {fmtNum(tec.salidas)}
                                 </span>
                               </td>
                               <td>
-                                {tec.fecha_mas_antigua ? (
-                                  <span
-                                    className={`idb-dias-badge ${tec.alerta_retraso ? 'idb-dias-badge--warn' : ''}`}
-                                  >
-                                    {tec.dias_sin_instalar} días
-                                    {tec.alerta_retraso ? ' (>15d)' : ''}
-                                  </span>
-                                ) : (
-                                  <span className="idb-muted">Sin fecha</span>
-                                )}
+                                {tec.ultima_salida || <span className="idb-muted">no está</span>}
                               </td>
                               <td className="idb-muted">
                                 {tec.oficinas?.slice(0, 2).join(', ') || '—'}
@@ -698,20 +618,12 @@ export default function InventarioDashboard() {
                         tick={{ fontSize: 11 }}
                       />
                       <Tooltip
-                        formatter={(val, name) => [fmtNum(val), name]}
+                        formatter={(val) => [fmtNum(val), 'Salidas']}
                         labelFormatter={(_, payload) =>
                           payload?.[0]?.payload?.oficina || ''
                         }
                       />
-                      <Legend />
-                      <Bar dataKey="instaladas" name="Instaladas" stackId="a" fill="#16a34a" />
-                      <Bar
-                        dataKey="pendientes"
-                        name="Pendientes"
-                        stackId="a"
-                        fill={colorPlanilla}
-                        radius={[0, 6, 6, 0]}
-                      />
+                      <Bar dataKey="total" name="Salidas" fill={colorPlanilla} radius={[0, 4, 4, 0]} />
                     </BarChart>
                   </ResponsiveContainer>
                 </div>
@@ -781,7 +693,7 @@ export default function InventarioDashboard() {
                 <div className="idb-card-head">
                   <div>
                     <h2>Préstamos activos</h2>
-                    <p>Equipos prestados aparte (no cuentan como bodega ni pendiente técnico)</p>
+                    <p>Equipos prestados aparte (no cuentan como bodega ni como salida)</p>
                   </div>
                   <span className="idb-count-pill idb-count-pill--lila">
                     {fmtNum(datos.prestamos.total_unidades)} uds

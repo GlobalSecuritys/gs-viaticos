@@ -102,6 +102,7 @@ CONFIG_EXCEL_COMWARE: Dict[str, Any] = {
         ],
         "estados": {
             "Bodega": "stock",
+            "Salida": "salida",
             "Salida - pendiente": "pendiente",
             "Salida - instalada": "instalado",
             "Préstamo": "prestamo",
@@ -168,6 +169,14 @@ def _limpiar_str(val: Any) -> str:
 
 def _limpiar_upper(val: Any) -> str:
     return _limpiar_str(val).upper()
+
+
+_ESTADO_VISIBLE = {"stock": "Bodega", "pendiente": "Salida", "instalado": "Salida", "prestamo": "Préstamo"}
+
+
+def _estado_visible(estado: Optional[str]) -> str:
+    """Texto que ve el usuario. Regla fija: toda salida es solo "Salida"."""
+    return _ESTADO_VISIBLE.get(estado or "stock", "Bodega")
 
 
 def _es_excepcion_serial(descripcion: str) -> bool:
@@ -581,25 +590,28 @@ def _parsear_comware_single_sheet(wb: openpyxl.Workbook, cfg: Dict[str, Any]) ->
                 "fila": row_num, "descripcion": desc_raw, "campo": "COLOR", "valor": color_desconocido,
             })
 
-        # Clasificación de estado según regla aprobada:
-        # 1. Lila #9999FF o OFICINA que empiece por PRESTAMO -> prestamo
-        es_prestamo = (
-            color_cat == "prestamo"
-            or _sin_tildes(ofic_raw).startswith("PRESTAMO")
+        # REGLA FIJA DE COMWARE: toda fila VERDE = SALIÓ DE BODEGA, aunque le falten
+        # técnico, oficina, fecha de salida o instalación, o la oficina diga
+        # "DEVOLUCIÓN". Nunca se cuenta como bodega (los datos faltantes los
+        # reporta E05 y la devolución E13). Pendiente/instalada es solo detalle:
+        # instalada = tiene OFICINA INSTALADA o FECHA DE INSTALACION registrada.
+        # Lila #9999FF (o, en filas no verdes, OFICINA que empiece por PRESTAMO) -> préstamo.
+        es_prestamo = color_cat == "prestamo" or (
+            color_cat != "salida" and _sin_tildes(ofic_raw).startswith("PRESTAMO")
         )
-        if es_prestamo:
-            estado = "prestamo"
-            etiqueta_color = "#9999FF"
-        elif color_cat == "salida":
+        if color_cat == "salida":
             tiene_inst = bool(ofic_inst_raw or f_inst_dt)
             estado = "instalado" if tiene_inst else "pendiente"
             etiqueta_color = color_hex or "#ADEBB8"
-            if not ofic_raw and not tec_raw and not f_sal_dt:
+            if not _es_excepcion_serial(desc_raw) and not ofic_raw and not tec_raw and not f_sal_dt:
                 adv_salidas_sin_despacho.append({
                     "fila": row_num,
                     "descripcion": desc_raw,
                     "serial": serial_raw or "N/A",
                 })
+        elif es_prestamo:
+            estado = "prestamo"
+            etiqueta_color = "#9999FF"
         else:
             estado = "stock"
             etiqueta_color = color_hex if color_cat == "cyan" else None
@@ -668,6 +680,12 @@ def _parsear_comware_single_sheet(wb: openpyxl.Workbook, cfg: Dict[str, Any]) ->
 def _parsear_comware_tabla_estado(ws: Any, fmt: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, List[Dict[str, Any]]], Dict[str, Any]]:
     """Formato principal de Comware: estado desde la columna ESTADO; fila = FILA EXCEL ORIGINAL.
 
+    REGLA FIJA DE COMWARE: ESTADO "Salida - pendiente" o "Salida - instalada" (fila
+    verde) = SALIÓ DE BODEGA, aunque le falten técnico, oficina, fecha de salida o
+    instalación, o la oficina diga "DEVOLUCIÓN". Nunca se cuenta como bodega; los
+    datos faltantes los reporta E05 y la devolución E13. Pendiente/instalada es
+    solo el detalle de si tiene instalación registrada.
+
     Las columnas deben venir con el nombre y en el orden de la configuración. Un
     ESTADO fuera de los permitidos rechaza la carga completa (un reemplazo que
     omitiera la fila borraría ese equipo del inventario).
@@ -704,6 +722,9 @@ def _parsear_comware_tabla_estado(ws: Any, fmt: Dict[str, Any]) -> Tuple[List[Di
         return row[i] if i < len(row) else None
 
     estados = {_cmp(k): val for k, val in fmt["estados"].items()}
+    # ESTADO "Salida" (el que escribe la app al exportar) = salió de bodega. Se acepta
+    # siempre, además de los textos del Excel original ("Salida - ...").
+    estados.setdefault(_cmp("Salida"), "salida")
     colores = {_cmp(k): val for k, val in fmt.get("colores_original", {}).items()}
 
     filas: List[Dict[str, Any]] = []
@@ -757,6 +778,10 @@ def _parsear_comware_tabla_estado(ws: Any, fmt: Dict[str, Any]) -> Tuple[List[Di
         ofic_raw = _limpiar_upper(v(row, "OFICINA"))
         tec_raw = _limpiar_upper(v(row, "TECNICO"))
         ofic_inst_raw = _limpiar_upper(v(row, "OFICINA INSTALADA"))
+        if estado == "salida":
+            # Valor interno según OFICINA INSTALADA / FECHA DE INSTALACION (no se muestra:
+            # en todas las vistas es solo "Salida")
+            estado = "instalado" if (ofic_inst_raw or f_inst_dt) else "pendiente"
         obs_raw = _limpiar_str(v(row, "OBSERVACION"))
         ord_desp_raw = _limpiar_str(v(row, "NUMERO DE ORDEN DESPACHO"))
         concat_raw = _limpiar_str(v(row, "CONCATENADO"))
@@ -789,7 +814,7 @@ def _parsear_comware_tabla_estado(ws: Any, fmt: Dict[str, Any]) -> Tuple[List[Di
             serial_filas[serial_raw].append(fila_ref)
         elif not _es_excepcion_serial(desc_raw):
             adv_sin_serial.append({"fila": fila_ref, "descripcion": desc_raw, "oficina": ofic_raw})
-        if estado in ("pendiente", "instalado") and not ofic_raw and not tec_raw and not f_sal_dt:
+        if estado in ("pendiente", "instalado") and not _es_excepcion_serial(desc_raw) and not ofic_raw and not tec_raw and not f_sal_dt:
             adv_salidas_sin_despacho.append({"fila": fila_ref, "descripcion": desc_raw, "serial": serial_raw or "N/A"})
 
         filas.append({
@@ -1100,7 +1125,7 @@ def _parsear_excel_multi_sheet(wb: openpyxl.Workbook, cfg: Dict[str, Any]) -> Tu
                     estado = "instalado"
                 else:
                     estado = "pendiente"
-                if not ofic_raw and not tec_raw and not fs_dt:
+                if not _es_excepcion_serial(desc_raw) and not ofic_raw and not tec_raw and not fs_dt:
                     adv_salidas_sin_despacho.append({"fila": rnum, "hoja": sname, "descripcion": desc_raw, "serial": serial_raw or "N/A"})
 
             filas.append({
@@ -1253,12 +1278,13 @@ def _calcular_diff(filas_nuevas: List[Dict[str, Any]], filas_actuales: List[Dict
     for k in comunes:
         rn = map_nuevo[k]
         ra = map_actual[k]
-        if rn.get("estado") != ra.get("estado"):
+        # Se compara el estado visible (Bodega / Salida / Préstamo): toda salida es "Salida"
+        if _estado_visible(rn.get("estado")) != _estado_visible(ra.get("estado")):
             cambios_estado.append({
                 "serial": rn.get("serial") or "Sin serial",
                 "descripcion": rn.get("descripcion"),
-                "estado_anterior": ra.get("estado"),
-                "estado_nuevo": rn.get("estado"),
+                "estado_anterior": _estado_visible(ra.get("estado")),
+                "estado_nuevo": _estado_visible(rn.get("estado")),
                 "tecnico": rn.get("tecnico") or ra.get("tecnico"),
             })
         else:
@@ -1281,7 +1307,7 @@ def _calcular_diff(filas_nuevas: List[Dict[str, Any]], filas_actuales: List[Dict
         return {
             "serial": r.get("serial") or "Sin serial",
             "descripcion": r.get("descripcion"),
-            "estado": r.get("estado"),
+            "estado": _estado_visible(r.get("estado")),
             "tecnico": r.get("tecnico"),
             "oficina": r.get("oficina"),
         }
